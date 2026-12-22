@@ -33,11 +33,11 @@ EXPECTED: Dict[str, Tuple[str, str]] = {
     "neg_safe_to_clear.jsonl": ("clean", "no_question"),
     "neg_qa_session.jsonl": ("clean", "no_question"),
     "neg_answered_then_committed.jsonl": ("clean", "no_question"),
-    "neg_question_then_queued_human.jsonl": ("clean", "human_after_final"),
-    "neg_question_then_pasted_content.jsonl": ("clean", "human_after_final"),
+    "pos_cut_queued_prompt.jsonl": ("cut_off", "no_reply"),
+    "pos_cut_pasted_prompt.jsonl": ("cut_off", "no_reply"),
     "neg_qmark_only_in_url.jsonl": ("clean", "no_question"),
     "neg_qmark_only_in_code.jsonl": ("clean", "no_question"),
-    "neg_question_then_tool_use.jsonl": ("clean", "tool_use_after_final"),
+    "pos_cut_after_tool.jsonl": ("cut_off", "result_no_reply"),
     "neg_anything_else.jsonl": ("clean", "ignored_tail"),
     "auto_sdk_cli_question.jsonl": ("open_question", "offer_q"),
     "neg_api_server_error.jsonl": ("api_error", "server_error"),
@@ -47,6 +47,9 @@ EXPECTED: Dict[str, Tuple[str, str]] = {
     "neg_interrupted_by_user.jsonl": ("clean", "human_after_final"),
     "neg_malformed_lines.jsonl": ("clean", "no_question"),
     "neg_limit_words_in_long_prose.jsonl": ("clean", "no_question"),
+    "neg_turn_ended_without_text.jsonl": ("clean", "tool_use_after_final"),
+    "neg_tool_refused.jsonl": ("clean", "tool_use_after_final"),
+    "neg_reply_about_a_limit.jsonl": ("clean", "no_question"),
 }
 
 
@@ -136,8 +139,8 @@ class RuleOrderTests(unittest.TestCase):
         # Rule 4 comes before 4b (turn continued) and before the ignore patterns of rule 5 ...
         self.assertEqual(classify(summary("Anything else?", pending_tool="AskUserQuestion", human_after_final=True), DEFAULTS),
                          ("open_question", "ask_user"))
-        # ... and after rules 1 to 3.
-        self.assertEqual(classify(summary(None, pending_tool="AskUserQuestion")), ("empty", "no_final_text"))
+        # ... and after rules 2 and 3. A question box with no text before it still waits (v4).
+        self.assertEqual(classify(summary(None, pending_tool="AskUserQuestion")), ("open_question", "ask_user"))
         self.assertEqual(classify(summary("x", final_error="rate_limit", pending_tool="AskUserQuestion")), ("usage_limit", "limit_meta"))
         self.assertEqual(classify(summary("API Error", final_is_api_error=True, final_error="server_error", pending_tool="ExitPlanMode")),
                          ("api_error", "server_error"))
@@ -147,6 +150,30 @@ class RuleOrderTests(unittest.TestCase):
         self.assertEqual(classify(summary("Done.", pending_tool="askuserquestion")), ("clean", "no_question"))
         self.assertEqual(classify(summary("Done.", pending_tool=["AskUserQuestion"])), ("clean", "no_question"))  # unhashable: no crash
         self.assertEqual(classify(summary("Done.", pending_tool=None)), ("clean", "no_question"))
+
+    def test_cut_off(self) -> None:
+        for how in ("no_reply", "tool_no_result", "result_no_reply"):
+            with self.subTest(how=how):
+                self.assertEqual(classify(summary("Want me to push?", tool_use_after_final=True, cut_off=how)), ("cut_off", how))
+                self.assertEqual(classify(summary(None, cut_off=how)), ("cut_off", how))  # before the first reply
+                self.assertTrue(Ending("cut_off", how).flagged)
+                self.assertEqual(C.tier("cut_off", how), "waiting")
+        # the limit and the question box say more than "cut off", so they win
+        self.assertEqual(classify(summary("x", final_error="rate_limit", cut_off="no_reply")).verdict, "usage_limit")
+        self.assertEqual(classify(summary("x", pending_tool="ExitPlanMode", cut_off="tool_no_result")).reason, "plan_approval")
+        # an API error the session went on from, then got cut off
+        self.assertEqual(classify(summary("x", final_is_api_error=True, final_error="server_error", cut_off="no_reply")).verdict, "cut_off")
+        self.assertEqual(classify(summary("Done.", cut_off="something new")), ("clean", "no_question"))
+
+    def test_a_reply_about_a_limit_is_not_the_banner(self) -> None:
+        reply = "You've hit your weekly limit on the staging API key, so I switched to the backup key. Done."
+        self.assertFalse(is_limit_text(reply))
+        self.assertEqual(classify(summary(reply)), ("clean", "no_question"))
+        # word for word the banner, but a model wrote it
+        same = "You've hit your weekly limit."
+        self.assertEqual(classify(summary(same, final_synthetic=False)), ("clean", "no_question"))
+        self.assertEqual(classify(summary(same, final_synthetic=True)), ("usage_limit", "limit_text"))
+        self.assertEqual(classify(summary(same)), ("usage_limit", "limit_text"))  # model unknown: the wording decides
 
     def test_turn_continued(self) -> None:
         self.assertEqual(classify(summary("Want me to push?", human_after_final=True)), ("clean", "human_after_final"))
@@ -957,7 +984,7 @@ class SaveOfferTests(unittest.TestCase):
 
 class TierTests(unittest.TestCase):
     def test_constants(self) -> None:
-        self.assertEqual(C.CLASSIFIER_VERSION, 3)
+        self.assertEqual(C.CLASSIFIER_VERSION, 4)
         self.assertEqual((C.OFFER_Q, C.WAITING, C.SOFT), ("offer_q", "waiting", "soft"))
         self.assertEqual(C.TIERS, ("waiting", "soft"))
         self.assertFalse(C.WAITING_REASONS & C.SOFT_REASONS)

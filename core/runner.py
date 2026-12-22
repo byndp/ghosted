@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional
 from urllib.parse import urlsplit
 
-from core import classify
+from core import agents, classify
 from core import config as config_mod
 from core import detector, digest, evidence, sanitize, schedule, timeutil
 from core import ledger as ledger_mod
@@ -160,10 +160,16 @@ def _scan_notes(result: Optional[detector.ScanResult]) -> List[str]:
     return ["%d session file(s) could not be scanned (%s)" % (len(result.errors), ", ".join(kinds))]
 
 
+def _items(cfg: Any, led: Any) -> Dict[str, Any]:
+    """The items to render; an open interrupted one whose session file is gone says so."""
+    return {iid: dict(it, gone=True) if it.get("kind") == "interrupted" and it.get("status") in ("open", "snoozed")
+            and detector.history_gone(cfg, it.get("session_uuid")) else it for iid, it in led.items().items()}
+
+
 def _write_digest(cfg: Any, led: Any, now: datetime, run: Optional[Mapping[str, Any]], sync: Any,
                   notes: Optional[List[str]] = None) -> str:
     live = digest.live_waiting(led.stops(), led.load_state(), now, cfg)
-    text = digest.render(led.items(), now, cfg.timezone, run=run, sync=sync, live=live, notes=notes)
+    text = digest.render(_items(cfg, led), now, cfg.timezone, run=run, sync=sync, live=live, notes=notes)
     led.write_digest(text)
     return text
 
@@ -213,7 +219,8 @@ def interrupted_tier(cfg: Any, item: Mapping[str, Any]) -> Optional[str]:
     whether its evidence says the work is still unsaved. None for any other kind."""
     if item.get("kind") != "interrupted":
         return None
-    verdict = classify.USAGE_LIMIT if detector.ending_of(item) == evidence.ENDING_LIMIT else classify.OPEN_QUESTION
+    verdict = {evidence.ENDING_LIMIT: classify.USAGE_LIMIT,
+               evidence.ENDING_CUT: classify.CUT_OFF}.get(detector.ending_of(item), classify.OPEN_QUESTION)
     return classify.tier(verdict, item.get("reason"), getattr(cfg, "direct_questions", classify.WAITING),
                          unsaved=evidence.unsaved_from_text(item.get("evidence")))
 
@@ -383,7 +390,7 @@ def _run(cfg: Any, now: Any, notify: bool, scan: bool, adapter: Any) -> RunOutco
                 pass  # the sync below reports the problem; ids still come from local state
         if scan:
             try:
-                result = detector.scan(cfg, led, start)
+                result = detector.scan(cfg, led, start, live=agents.live)
             except Exception as exc:
                 ok, error = False, describe(exc)
         record: Dict[str, Any] = {
@@ -456,12 +463,12 @@ def sweep(cfg: Any, now: Any = None, scan: bool = True) -> str:
             if existing.strip():
                 return "_%s_\n\n%s" % (BUSY_NOTE, existing)
             live = digest.live_waiting(led.stops(), led.load_state(), start, cfg)
-            return digest.render(led.items(), start, cfg.timezone, run=_last_run(led),
+            return digest.render(_items(cfg, led), start, cfg.timezone, run=_last_run(led),
                                  sync=default_sync_label(cfg), live=live, notes=[BUSY_NOTE_FRESH])
         notes: List[str] = []
         if scan:
             try:
-                notes.extend(_scan_notes(detector.scan(cfg, led, start)))
+                notes.extend(_scan_notes(detector.scan(cfg, led, start, live=agents.live)))
             except Exception as exc:
                 notes.append("scan failed: " + describe(exc))
         return _write_digest(cfg, led, start, _last_run(led), default_sync_label(cfg), notes)

@@ -1,6 +1,6 @@
 ---
 name: ghosted
-description: Lists the Claude Code sessions the user ghosted, meaning sessions still waiting on them (a question nobody answered, a usage limit that cut the work off, a plan waiting for approval, a dated promise coming due), each with the command to pick it back up, by running ghosted report. Use for /ghosted, "what did I ghost?", "which sessions are waiting on me", "any loose ends?", "what did I leave hanging this week", "what's waiting on me across my projects".
+description: Lists the Claude Code sessions the user ghosted, meaning sessions still waiting on them (a question nobody answered, work cut off by a crash or a usage limit, a plan waiting for approval, a dated promise coming due) or about to be deleted by Claude Code, each with the command to pick it back up, by running ghosted report. Use for /ghosted, "what did I ghost?", "which sessions are waiting on me", "any loose ends?", "what did I leave hanging this week", "what's waiting on me across my projects".
 argument-hint: "[today|7d|30d|all] [--soft] [--plain] [--project NAME] | receipt"
 ---
 
@@ -12,7 +12,7 @@ This listing holds no code. Ghosted itself is a small open-source Python program
 (github.com/byndp/ghosted, MIT, standard library only, no network calls of its own), fetched and
 run by `uv` at a fixed, reviewed release. Run it with the Bash tool exactly as written here:
 
-    uvx --from git+https://github.com/byndp/ghosted@v0.2.0 ghosted
+    uvx --from git+https://github.com/byndp/ghosted@v0.3.0 ghosted
 
 Below, `GHOSTED` stands for that whole line. Do not change the version after `@`. The user
 approves the command the first time it runs.
@@ -53,9 +53,12 @@ The report numbers each item. When the user then says:
 - `dismiss 7` (or "that one isn't real") -> run `GHOSTED dismiss 7`; "handled elsewhere" -> `GHOSTED dismiss 7 --reason handled_elsewhere`
 - `snooze 7 3d` -> run `GHOSTED snooze 7 3d` (`1d`, `3d` or `mon`)
 - `soft` / "show the soft ones" -> run the report again with `--soft` (same window)
+- `followup` (or "let them finish what doesn't need me") -> run `GHOSTED followup` and show the plan it
+  prints. It sends nothing. To send, the user runs the `uvx` line and ` followup --send` in their own
+  terminal; never add `--send` or `--daily` from here.
 
-Show each command's one-line answer as printed. To resume a session, the user pastes the
-report's `cd ... && claude --resume ...` line into a terminal; do not run it from here.
+Show each command's answer as printed. To resume a session, the user pastes the report's
+`claude --resume ...` line into a terminal; do not run it from here.
 
 ## When something goes wrong
 

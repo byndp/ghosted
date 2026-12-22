@@ -204,6 +204,18 @@ def _parser():
     p.add_argument("window", nargs="?", metavar="WINDOW",
                    help="today, Nd (1d..3650d) or all; default all (everything on disk)")
 
+    p = command("followup", _cmd_followup, "ask unfinished sessions to finish what doesn't need you "
+                                           "(shows the plan; sends nothing without --send)",
+                allow_abbrev=False)
+    p.add_argument("ids", nargs="*", metavar="N", help="only these: the report's numbers, or session ids")
+    p.add_argument("--send", action="store_true",
+                   help="really send it: each session is resumed once, can only read and edit files in its "
+                        "own folder, and uses your Claude plan")
+    p.add_argument("--max", type=int, metavar="N", help="at most N sessions a day (default 3, up to 10)")
+    p.add_argument("--window", metavar="WINDOW", default="7d", help="today, Nd or all; default 7d")
+    p.add_argument("--daily", metavar="HH:MM|off",
+                   help="macOS: do this every day at HH:MM on its own (off removes the job)")
+
     p = command("add", _cmd_add, "register a dated promise or a decision waiting on someone")
     p.add_argument("local_title", help="the full title; it stays on your computer")
     p.add_argument("--public", help="the neutral title the phone shows (required)")
@@ -573,7 +585,8 @@ def _cmd_mixed(ns, ctx) -> int:
     _say("%s %s: %d uncommitted, from %d %s (split by timing, a guess)"
          % (target, item.get("project") or "", len(entries), len(ranked), "session" if len(ranked) == 1 else "sessions"))
     for uuid, c in ranked:
-        cmd = detector.resume_command(pull.launch_cwd(ctx.ledger, report, uuid, state_sessions), uuid, home=home)
+        cmd = detector.resume_now(pull.launch_cwd(ctx.ledger, report, uuid, state_sessions), uuid, home=home,
+                                  desktop=(state_sessions.get(uuid) or {}).get("desktop") is True)[0]
         _say("  %*d  %s  %s" % (width, c, uuid, cmd))
     if not ns.session:
         _say("  %*d  %s  (more than one session worked here within %d s)" % (width, counts.get(touches.AMBIGUOUS, 0),
@@ -698,7 +711,11 @@ def _cmd_list(ns, ctx) -> int:
             _say("  %s  %s" % (item.get("id"), item.get("local_title") or item.get("title") or ""))
             _say("           %s" % _detail_line(item, key, ctx.now, ctx.tz))
             if item.get("kind") == "interrupted" and item.get("resume") and key != "closed":
-                _say("           %s" % item["resume"])
+                from core import detector
+
+                gone = detector.history_gone(ctx.cfg, item.get("session_uuid"))
+                _say("           %s" % (detector.GONE_TEXT if gone
+                                        else detector.usable_resume(item["resume"])))
     return 0
 
 
@@ -1026,6 +1043,7 @@ def _cmd_report(ns, ctx) -> int:
     if ns.json:
         _say(pull.render_json(rep, quotes=ns.quotes).rstrip("\n"))
     else:
+        rep.marks = bool(ns.markdown)
         text = pull.render_text(rep, quotes=not ns.no_quotes, soft=ns.soft, plain=ns.plain,
                                 debug=ns.debug).rstrip("\n")
         tty = bool(getattr(sys.stdout, "isatty", None) and sys.stdout.isatty())
@@ -1033,6 +1051,114 @@ def _cmd_report(ns, ctx) -> int:
             _say(pull.markdown(text).rstrip("\n"))
         else:
             _say(pull.colorize(text) if pull.use_color(ctx.env, tty) else text)
+    return 0
+
+
+def _cmd_followup(ns, ctx) -> int:
+    """`ghosted followup [N...] [--send]` (contract 16.26). Prints ids, projects and reasons only."""
+    import shutil
+
+    from core import followup, pull
+
+    try:
+        pull.parse_window(ns.window)
+    except ValueError as exc:
+        raise CliError(str(exc), 2) from None
+    if ns.daily is not None:
+        return _followup_daily(ns, ctx)
+    cap = followup.DAILY_CAP if ns.max is None else ns.max
+    if not 1 <= cap <= followup.MAX_CAP:
+        raise CliError("--max is 1 to %d" % followup.MAX_CAP, 2)
+    blocked = followup.cannot_send(ctx.cfg, ctx.env)
+    if ns.send and blocked:
+        raise CliError("nothing was sent: " + blocked, 1)
+
+    def fresh():
+        return pull.gather(ctx.cfg, ctx.ledger, ctx.now if ctx.env.get("GHOSTED_NOW") else None, window=ns.window, live=_live_agents(ctx),
+                           unsaved=False, record=False)
+    rep = fresh()
+    live = rep.live
+    try:
+        sent = followup.load(ctx.cfg)
+        found = followup.candidates(rep, sent, ns.ids)
+    except ValueError as exc:
+        raise CliError(str(exc), 1) from None
+    ready = [row for row, why in found if why is None]
+    if not found:
+        if blocked:
+            _say("--send would refuse now: %s." % blocked)
+        _say("No such session in the report." if ns.ids else "Nothing to follow up.")
+        return 1 if ns.ids else 0
+    if not ns.send:
+        room = max(0, cap - followup.sent_today(sent, ctx.now, rep.tz))
+        if live is None:
+            blocked = blocked or "`claude agents` gave no answer, so running sessions can't be told apart"
+        if blocked:
+            room = 0
+            _say("--send would refuse now: %s." % blocked)
+        _say("Dry run: nothing was sent. --send would ask %d of %d to finish what doesn't need you:"
+             % (min(len(ready), room), len(found)))
+        for row, why in found:
+            number = "%4d" % row["n"] if isinstance(row.get("n"), int) else "   -"
+            _say("  %s  %s %s  %s" % (number, pull.one_line(row["project"]), row["session_uuid"][:8],
+                                      "no: " + why if why else "yes"))
+        _say("Each one can only read, and edit files in its own folder: no commands, no web, no push. It uses "
+             "your Claude plan, or your API key if one is set (it stops after %d turns or about $%s each, %d a day)."
+             % (followup.MAX_TURNS, followup.BUDGET_USD, cap))
+        return 0
+    if live is None:
+        raise CliError("`claude agents` gave no answer, so running sessions can't be told apart: nothing was sent", 1)
+    exe = shutil.which("claude", path=ctx.env.get("PATH") or os.defpath)
+    if not exe:
+        raise CliError("claude is not on PATH: nothing was sent", 1)
+    for row, why in found:
+        if why and ns.ids:
+            _say("%s %s  skipped: %s" % (pull.one_line(row["project"]), row["session_uuid"][:8], why))
+    if not ready:
+        _say("Nothing to follow up.")
+        return 0
+    try:
+        failed = followup.send(ctx.cfg, rep, ready, exe=exe, env=ctx.env, cap=cap,
+                               fresh=fresh, live=lambda: _live_agents(ctx), say=_say, named=bool(ns.ids))
+    except (followup.Busy, ValueError) as exc:
+        raise CliError(str(exc), 1) from None
+    return 1 if failed else 0
+
+
+def _followup_daily(ns, ctx) -> int:
+    import re
+    import shutil
+
+    from core import followup, install
+
+    if ns.send or ns.ids or ns.max is not None:
+        raise CliError("--daily goes alone", 2)
+    if not install.has_launchctl(ctx.env):
+        raise CliError("--daily needs launchctl (macOS). Elsewhere, run `ghosted followup --send` from cron", 1)
+    ictx = install.make_context(cfg=ctx.cfg, environ=ctx.env, now=ctx.now)
+    if ns.daily.strip().lower() == "off":
+        try:
+            _say("The daily follow-up is off." if followup.job_off(ictx) else "There was no daily follow-up.")
+        except RuntimeError as exc:
+            raise CliError(str(exc), 1) from None
+        return 0
+    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", ns.daily.strip())
+    if not m:
+        raise CliError("--daily takes a time such as 08:30, or off", 2)
+    blocked = followup.cannot_send(ctx.cfg, ctx.env)
+    if blocked:
+        raise CliError("no daily follow-up: " + blocked, 1)
+    if not (install.REPO_ROOT / "bin" / "ghosted").is_file():
+        raise CliError("this needs a clone of the repo: this copy runs from a package (uvx or pip)", 1)
+    exe = shutil.which("claude", path=ctx.env.get("PATH") or os.defpath)
+    if not exe:
+        raise CliError("claude is not on PATH, so the job could not run", 1)
+    problem = followup.job_on(ictx, exe, int(m.group(1)), int(m.group(2)), ns.window, ctx.env)
+    if problem:
+        raise CliError(problem, 1)
+    _say("On: every day at %02d:%s, up to %d unfinished sessions are asked to finish what doesn't need you. "
+         "It uses your Claude plan. Off again: ghosted followup --daily off"
+         % (int(m.group(1)), m.group(2), followup.DAILY_CAP))
     return 0
 
 
@@ -1237,6 +1363,21 @@ def _install(ns, ctx, remove) -> int:
     ictx = install.make_context(cfg=ctx.cfg, environ=ctx.env, force=ns.force, now=ctx.now)
     if remove:
         steps = install.uninstall(ictx, names, dry_run=ns.dry_run) if names else []
+        if ns.all:
+            from core import followup
+
+            job = followup.job_path(ictx.home)
+            there = job.exists()
+            if ns.dry_run:
+                there = there or (install.has_launchctl(ctx.env) and followup.job_loaded(ictx))
+            elif there or install.has_launchctl(ctx.env):
+                try:
+                    there = followup.job_off(ictx)   # by its label: the file may be gone and the job on
+                except RuntimeError as exc:
+                    there = False
+                    steps.append(install.Step("followup", "error", str(job), str(exc), ok=False))
+            if there:
+                steps.append(install.Step("followup", "remove", str(job), "the daily follow-up", changed=True))
         if getattr(ns, "claude_md", False) or ns.all:
             try:
                 steps.append(claudemd.remove(ictx, dry_run=ns.dry_run))

@@ -66,9 +66,9 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
-from core import classify, evidence, notifier, sanitize, timeutil, transcript
+from core import agents, classify, evidence, notifier, sanitize, timeutil, transcript
 from core import ledger as ledger_mod
 
 STATE_VERSION = 1
@@ -83,6 +83,10 @@ AUTOMATED_TEMP = "temp_folder"
 # (contract 16.13). The folder may be gone after a restart, so its resume command is not kept.
 TEMP_ROOTS: Tuple[str, ...] = tuple(dict.fromkeys(
     (tempfile.gettempdir(), "/tmp", "/private/tmp", "/var/tmp", "/private/var/folders")))
+# Claude Code's own worktrees sit in here (contract 16.23).
+WORKTREE_MARK = os.path.join(os.sep, ".claude", "worktrees", "")
+_GITDIR_RE = re.compile(r"gitdir:\s*(/.+)/\.git/worktrees/[^/\n]+\s*$")
+DESKTOP_ENTRYPOINT = "claude-desktop"  # also claude-desktop-3p (issue 117846; not documented)
 WHY_ACTIVE = "active"
 WHY_LIMIT = "limit"
 DRIFT_TOP_TYPES = 5
@@ -155,7 +159,7 @@ def project_for(cwd: Optional[str], cfg: Any) -> str:
     """
     if not isinstance(cwd, str) or not cwd.strip() or "\x00" in cwd:
         return UNKNOWN_PROJECT
-    path = os.path.normpath(os.path.expanduser(cwd.strip()))
+    path = worktree_owner(os.path.normpath(os.path.expanduser(cwd.strip())))
     roots = [os.path.normpath(str(r)) for r in (getattr(cfg, "workspace_roots", None) or [])]
     real_path: Optional[str] = None
     for root in roots:
@@ -171,20 +175,82 @@ def project_for(cwd: Optional[str], cfg: Any) -> str:
         return _clean_name(rel.split(os.sep)[0])
     top = git_toplevel(path)
     if top:
+        top = worktree_owner(top)
         return _clean_name(os.path.basename(top) or top)
     return _clean_name(os.path.basename(path) or path)
 
 
-def resume_command(cwd: Optional[str], uuid: str, home: Optional[str] = None) -> str:
+def worktree_owner(path: str) -> str:
+    """The repo a git worktree belongs to, else ``path`` (contract 16.23). Read from the path for
+    Claude Code's own ``<repo>/.claude/worktrees/<name>`` (which works after the worktree is
+    gone), else from the ``.git`` file a worktree has at its top (no subprocess)."""
+    head, sep, _ = path.partition(WORKTREE_MARK)
+    if sep and head:
+        return head
+    link = os.path.join(path, ".git")
+    try:
+        if not os.path.isfile(link):
+            return path
+        with open(link, encoding="utf-8", errors="replace") as f:
+            m = _GITDIR_RE.match(f.read(4096))
+    except (OSError, ValueError):
+        return path
+    return m.group(1) if m else path
+
+
+def is_desktop(summary: Any) -> bool:
+    """A session started or last continued in the Claude desktop app (its ``entrypoint``)."""
+    names = (getattr(summary, "first_entrypoint", None), getattr(summary, "last_entrypoint", None))
+    return any(isinstance(n, str) and n.startswith(DESKTOP_ENTRYPOINT) for n in names)
+
+
+def resume_command(cwd: Optional[str], uuid: str, home: Optional[str] = None, desktop: bool = False) -> str:
     """``cd ~/workspace/boathouse && claude --resume <uuid>`` (contract 6.8).
 
-    ``claude --resume`` only finds a session from its launch directory, so the command starts with
-    a ``cd`` there, written with ``~`` under HOME and shell-quoted only where needed.
+    The session's own directory comes first so it goes on where it was, written with ``~`` under
+    HOME and shell-quoted only where needed. Without ``cwd`` (or when the folder is gone, contract
+    16.23) the command stands alone: Claude Code 2.1.223 and later finds the id from any directory.
+    ``desktop`` opens it in the desktop app, where it was running.
     """
-    tail = "claude --resume %s" % shlex.quote(uuid)
+    tail = "claude %s--resume %s" % ("--desktop " if desktop else "", shlex.quote(uuid))
     if not isinstance(cwd, str) or not cwd.strip():
         return tail
     return "%s && %s" % (cd_command(cwd, home), tail)
+
+
+def resume_now(cwd: Optional[str], uuid: str, home: Optional[str] = None,
+               desktop: bool = False) -> Tuple[str, bool]:
+    """``(command, folder_gone)`` for right now: without the ``cd`` when the folder no longer
+    exists, since that command would only fail (contract 16.23)."""
+    gone = isinstance(cwd, str) and bool(cwd.strip()) and not os.path.isdir(cwd)
+    return resume_command(None if gone else cwd, uuid, home, desktop), gone
+
+
+GONE_TEXT = "its history isn't in this Claude profile any more, so there is nothing to resume here"
+
+
+def history_gone(cfg: Any, uuid: Any) -> bool:
+    """Whether this session's file is not under projects_dir: Claude Code deleted it, or it belongs to
+    another profile. False when the folder can't be read: that says nothing about one session."""
+    root = Path(cfg.projects_dir)
+    if not isinstance(uuid, str) or not uuid or os.sep in uuid or not root.is_dir():
+        return False
+    try:
+        return not any((folder / (uuid + ".jsonl")).is_file() for folder in root.iterdir())
+    except OSError:
+        return False
+
+
+def usable_resume(command: str) -> str:
+    """A stored resume command without its ``cd`` when that folder is gone."""
+    head, sep, tail = command.rpartition(" && ")
+    if not sep or not head.startswith("cd "):
+        return command
+    try:
+        folder = os.path.expanduser(shlex.split(head)[1])
+    except (ValueError, IndexError):
+        return command
+    return command if os.path.isdir(folder) else tail
 
 
 def cd_command(cwd: str, home: Optional[str] = None) -> str:
@@ -203,9 +269,9 @@ def cd_command(cwd: str, home: Optional[str] = None) -> str:
 
 def interrupted_title(project: str, ended_local_date: date, verdict: str) -> str:
     """The fixed public title: ``"{project}: session MM-DD ended on usage limit"`` (or ``"... on an
-    open question"``). Nothing from the transcript goes in it."""
-    what = "usage limit" if verdict == classify.USAGE_LIMIT else "an open question"
-    return "%s: session %s ended on %s" % (project, timeutil.mmdd(ended_local_date), what)
+    open question"``, ``"... cut off mid-task"``). Nothing from the transcript goes in it."""
+    what = evidence.ENDINGS.get(verdict, evidence.ENDING_QUESTION)
+    return "%s: session %s %s" % (project, timeutil.mmdd(ended_local_date), what)
 
 
 def safe_title(project: str, ended_local_date: date, verdict: str) -> Tuple[str, str]:
@@ -297,9 +363,17 @@ def reset_deadline(resets_at: Any, now_ts: float, active_seconds: float) -> Opti
     return until
 
 
+def _ending_ts(summary: Any) -> Any:
+    """The timestamp of the ending: the entry a cut-off session stopped at, else the final text."""
+    if getattr(summary, "cut_off", None):
+        return getattr(summary, "cut_ts", None)  # None: the older text's time would be wrong
+    return getattr(summary, "final_ts", None)
+
+
 def ended_at(summary: Any, now: datetime) -> datetime:
-    """When the session ended: the final assistant text's timestamp, else the file mtime."""
-    ts = getattr(summary, "final_ts", None)
+    """When the session ended: the final assistant text's timestamp (for a cut-off session, the
+    last thing it did), else the file mtime."""
+    ts = _ending_ts(summary)
     if isinstance(ts, str):
         try:
             return timeutil.parse_iso(ts)
@@ -315,10 +389,11 @@ def ended_at(summary: Any, now: datetime) -> datetime:
 
 
 def flagged_at(summary: Any) -> Optional[datetime]:
-    """When the session's final assistant text was written, or None when the transcript gives no
-    readable timestamp. Only a real timestamp may reopen a closed item: the mtime fallback of
-    ``ended_at`` moves whenever anything is appended, which is not a new ending."""
-    ts = getattr(summary, "final_ts", None)
+    """When the session's final assistant text was written (a cut-off session: its last entry), or
+    None when the transcript gives no readable timestamp. Only a real timestamp may reopen a closed
+    item: the mtime fallback of ``ended_at`` moves whenever anything is appended, which is not a
+    new ending."""
+    ts = _ending_ts(summary)
     if not isinstance(ts, str):
         return None
     try:
@@ -332,6 +407,8 @@ def ending_of(item: Mapping[str, Any]) -> str:
     title = item.get("title")
     if isinstance(title, str) and title.endswith("ended on usage limit"):
         return evidence.ENDING_LIMIT
+    if isinstance(title, str) and title.endswith(evidence.ENDING_CUT):
+        return evidence.ENDING_CUT
     return evidence.ENDING_QUESTION
 
 
@@ -492,7 +569,8 @@ def _parse_ts(value: Any) -> Optional[float]:
 
 
 class _Scan:
-    def __init__(self, cfg: Any, ledger: Any, now: datetime, since_floor: Optional[datetime] = None) -> None:
+    def __init__(self, cfg: Any, ledger: Any, now: datetime, since_floor: Optional[datetime] = None,
+                 live: Optional[Callable[[], Any]] = None) -> None:
         self.cfg = cfg
         self.ledger = ledger
         self.now = now
@@ -508,6 +586,9 @@ class _Scan:
         self.temp_roots = resolved_temp_roots() if getattr(cfg, "skip_temp_folders", True) else None
         self.git_cache: Dict[str, Optional[Dict[str, Any]]] = {}
         self.upserted: Set[str] = set()
+        self.ask_live = live
+        self.live: Any = None  # what it said, asked at most once
+        self.stops: Optional[Dict[str, Dict[str, Any]]] = None  # the hook's last record per session
 
         state = ledger.load_state()
         self.state = state if isinstance(state, dict) else ledger_mod.default_state()
@@ -596,12 +677,13 @@ class _Scan:
         """True when this session owes a pass under the current classifier (contract 16.1)."""
         if info.get("reclassify") is True:
             return True
-        if not self.reclassify or rec is None:
+        if not self.reclassify:
             return False
-        if rec.get("verdict") == classify.OPEN_QUESTION:
-            return True
-        # v3 (contract 16.10): a summary ending may now be a hand-off; re-read the plain clean ones.
-        return rec.get("verdict") == classify.CLEAN and rec.get("reason") == classify.NO_QUESTION
+        if rec is None or info.get("why") == WHY_LIMIT:
+            return info.get("why") == WHY_LIMIT  # an older deferral lacks what the user did after it
+        # v4 (contract 16.23): a clean, empty or api_error ending may be a cut-off, a limit read from
+        # its wording may be a plain reply, and plan steps were never counted. Automated runs stay.
+        return rec.get("verdict") != classify.AUTOMATED
 
     def one(self, uuid: str, path: Path, st: os.stat_result) -> None:
         rec = self.sessions.get(uuid)
@@ -632,7 +714,7 @@ class _Scan:
             # deadline without re-parsing.
             known = info.get("version")
             version = known if isinstance(known, str) else None
-            if info.get("why") == WHY_LIMIT:
+            if info.get("why") == WHY_LIMIT and not force:
                 until = _parse_ts(info.get("until"))
                 if until is not None and self.now_ts < until:
                     self.keep_deferred(uuid)
@@ -671,6 +753,11 @@ class _Scan:
         resets = resets_iso(summary.final_resets_at) if verdict == classify.USAGE_LIMIT else None
         ended = ended_at(summary, self.now)
         project = project_for(launch, self.cfg)
+        if verdict == classify.CUT_OFF:
+            verdict, reason = self.hook_saw_the_end(uuid, summary) or (verdict, reason)
+        if verdict == classify.CUT_OFF and self.working(uuid):
+            self.defer(uuid, st, version, WHY_ACTIVE, reclassify=force)
+            return
         if verdict == classify.USAGE_LIMIT:
             until = reset_deadline(summary.final_resets_at, self.now_ts, self.active_seconds)
             if until is not None:
@@ -678,7 +765,9 @@ class _Scan:
                 # deferral keeps what a row needs (contract 16.3).
                 self.defer(uuid, st, version, WHY_LIMIT, until, extra={
                     "cwd": launch, "project": project, "ended_at": timeutil.to_iso(ended),
-                    "reason": reason, "resets_at": resets})
+                    "reason": reason, "resets_at": resets, "desktop": is_desktop(summary),
+                    "steps": transcript.plan_steps(path),
+                    "interrupted": bool(getattr(summary, "interrupted", False))})
                 self.result.deferred_limit += 1
                 return
 
@@ -686,13 +775,23 @@ class _Scan:
         base.update(verdict=verdict, reason=reason, ended_at=timeutil.to_iso(ended), cwd=launch, project=project)
         if resets is not None:
             base["resets_at"] = resets
+        if verdict == classify.CUT_OFF and getattr(summary, "cut_ts", None):
+            base["cut_at"] = summary.cut_ts  # to the millisecond: the hook writes within the same second
+        desktop = is_desktop(summary)
+        if desktop:
+            base["desktop"] = True
+        if getattr(summary, "interrupted", False):
+            base["interrupted"] = True  # the user stopped it: never followed up unattended
+        steps = transcript.plan_steps(path)
+        if steps is not None:
+            base["steps"] = list(steps)  # [open, total]: counts only, never a step's text
         existing = self.by_session.get(uuid)
 
         if verdict in classify.FLAGGED_VERDICTS:
             project, title = safe_title(project, ended_local, verdict)
             ev = evidence.evidence_text(evidence.ENDINGS[verdict], self.git(launch))
             item, applied = self.upsert(uuid, version, project, title, ev, False,
-                                        resume_command(launch, uuid), reason,
+                                        resume_command(launch, uuid, desktop=desktop), reason,
                                         interrupted_at=flagged_at(summary))
             self.result.flagged.append((uuid, verdict, reason, item.get("id")))
             if not applied:
@@ -708,6 +807,38 @@ class _Scan:
                 return
             base.update(item_id=item.get("id"), resumed=resumed)
         self.sessions[uuid] = base
+
+    def working(self, uuid: str) -> bool:
+        """Claude Code says this session is busy: a long tool call or subagent, not a cut-off."""
+        if self.ask_live is not None:
+            self.live, self.ask_live = self.ask_live(), None
+        return isinstance(self.live, dict) and agents.classify_live(self.live.get(uuid)) == agents.ACTIVE
+
+    def hook_saw_the_end(self, uuid: str, summary: Any) -> Optional[Tuple[str, str]]:
+        """What the Stop hook recorded at or after a cut-off session's last entry: the turn did end,
+        its last lines are just missing from the file. None when no such record exists."""
+        cut = flagged_at(summary)
+        if cut is None:
+            return None
+        if self.stops is None:
+            self.stops = {}
+            for rec in self.ledger.stops():
+                if not isinstance(rec, dict) or not isinstance(rec.get("session_id"), str):
+                    continue
+                at, prior = _parse_ts(rec.get("at")), self.stops.get(rec["session_id"])
+                if at is not None and (prior is None or at >= (_parse_ts(prior.get("at")) or 0)):
+                    self.stops[rec["session_id"]] = rec  # the latest by time, as the report reads them
+        rec = self.stops.get(uuid) or {}
+        if rec.get("event") != "Stop":
+            return None
+        try:
+            if not timeutil.not_before(rec.get("at"), cut):
+                return None
+        except (ValueError, TypeError):
+            return None
+        if rec.get("verdict") == classify.OPEN_QUESTION and isinstance(rec.get("reason"), str):
+            return classify.OPEN_QUESTION, rec["reason"]
+        return classify.CLEAN, classify.TOOL_USE_AFTER_FINAL
 
     # -- evidence refresh --------------------------------------------------------------------------
 
@@ -760,9 +891,9 @@ class _Scan:
                     self.keep_deferred(uuid)
         self.refresh()
         if self.reclassify and listing_failed and any(
-                rec.get("verdict") == classify.OPEN_QUESTION and uuid not in seen
+                rec.get("verdict") != classify.AUTOMATED and uuid not in seen
                 for uuid, rec in self.sessions.items()):
-            # A folder could not be listed: its open questions were never reached, so the debt
+            # A folder could not be listed: its sessions were never reached, so the debt
             # stays (a file that is really gone is not owed: with a clean listing it is not seen).
             self.reclassify_failed = True
         for uuid in list(self.sessions):
@@ -780,12 +911,14 @@ class _Scan:
         return self.result
 
 
-def scan(cfg: Any, ledger: Any, now: Any = None, since_floor: Any = None) -> ScanResult:
+def scan(cfg: Any, ledger: Any, now: Any = None, since_floor: Any = None,
+         live: Optional[Callable[[], Any]] = None) -> ScanResult:
     """One detector pass (contract section 6). ``now`` = an aware datetime or ISO string (default:
     the clock). ``since_floor`` (same forms, optional) lowers ``state.since`` to it when it is
     earlier, so files never seen and older than the old ``since`` become eligible (contract 16.3).
+    ``live`` returns the ``claude agents`` answer; it is called only when a session looks cut off.
     Raises only for problems with the ledger itself (a damaged items.json or state.json, a lock
     held too long); per-file problems land in ``ScanResult.errors``."""
     when = timeutil.now_utc() if now is None else timeutil.parse_iso(now)
     floor = None if since_floor is None else timeutil.parse_iso(since_floor)
-    return _Scan(cfg, ledger, when, floor).run()
+    return _Scan(cfg, ledger, when, floor, live).run()

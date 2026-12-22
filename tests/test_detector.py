@@ -394,17 +394,19 @@ class EndToEndTests(FixtureSetMixin, unittest.TestCase):
         self.assertEqual(r.items_added, len(expected))
         self.assertEqual(r.items_updated, 0)
         self.assertEqual({u: (v, why) for u, v, why, _ in r.flagged}, expected)
-        self.assertEqual(len(expected), 14)  # 12 flagged fixtures + SDK2 + GITREPO
+        self.assertEqual(len(expected), 17)  # 15 flagged fixtures + SDK2 + GITREPO
         items = {it["session_uuid"]: it for it in self.ledger.items().values()}
         self.assertEqual(set(items), set(expected))
         for uuid, (verdict, reason) in expected.items():
             item = items[uuid]
             with self.subTest(session=uuid[:8]):
                 summary = transcript.parse_transcript(self.env.paths[uuid])
-                ended = timeutil.local_date(timeutil.parse_iso(summary.final_ts), TZ)
+                stamp = summary.cut_ts if verdict == "cut_off" else summary.final_ts
+                ended = timeutil.local_date(timeutil.parse_iso(stamp), TZ)
                 project = detector.project_for(summary.launch_cwd, self.cfg)
-                what = "usage limit" if verdict == "usage_limit" else "an open question"
-                self.assertEqual(item["title"], "%s: session %s ended on %s" % (project, timeutil.mmdd(ended), what))
+                what = {"usage_limit": "ended on usage limit", "open_question": "ended on an open question",
+                        "cut_off": "cut off mid-task"}[verdict]
+                self.assertEqual(item["title"], "%s: session %s %s" % (project, timeutil.mmdd(ended), what))
                 self.assertEqual(item["local_title"], item["title"])
                 self.assertEqual((item["kind"], item["owner"], item["status"], item["rev"]), ("interrupted", "me", "open", 1))
                 self.assertEqual(item["review_at"], "2026-10-13")
@@ -892,11 +894,10 @@ class ReclassifyTests(FixtureSetMixin, unittest.TestCase):
         self.assertEqual(self.item_for(self.q)["reason"], "trailing_q")
 
     def open_question_uuids(self) -> List[str]:
-        """The sessions a stale classifier re-reads: open questions, and (v3, contract 16.10)
-        plain clean endings that may now be hand-offs."""
+        """The sessions a stale classifier re-reads: every one that is not automated (v4, contract
+        16.23: any other ending may be a cut-off now)."""
         return sorted(u for u, rec in self.ledger.load_state()["sessions"].items()
-                      if rec.get("verdict") == "open_question"
-                      or (rec.get("verdict") == "clean" and rec.get("reason") == "no_question"))
+                      if rec.get("verdict") != "automated")
 
     def test_state_records_the_classifier_version(self) -> None:
         self.assertEqual(self.ledger.load_state()["classifier"], classify.CLASSIFIER_VERSION)
@@ -910,7 +911,7 @@ class ReclassifyTests(FixtureSetMixin, unittest.TestCase):
                 with mock.patch.object(transcript, "parse_transcript", wraps=transcript.parse_transcript) as pt:
                     r = detector.scan(self.cfg, self.ledger, at(timedelta(hours=1 if stale else 2)))
                 parsed = sorted(Path(c.args[0]).name[:-len(".jsonl")] for c in pt.call_args_list)
-                self.assertEqual(parsed, expected)  # unchanged files, but only open questions
+                self.assertEqual(parsed, expected)  # unchanged files, automated runs left alone
                 self.assertEqual(r.reclassified, len(expected))
                 self.assertEqual(r.errors, [])
                 state = self.ledger.load_state()
@@ -999,19 +1000,20 @@ class ReclassifyTests(FixtureSetMixin, unittest.TestCase):
         self.assertEqual(r.errors, [])
         self.assertEqual(self.ledger.load_state()["classifier"], classify.CLASSIFIER_VERSION)
 
-    def test_clean_and_limit_sessions_are_not_reprocessed(self) -> None:
-        stale_classifier(self.ledger)
+    def test_a_session_stored_clean_by_an_older_version_is_found(self) -> None:
+        # 0.2.0 stored a session killed mid-work as clean; the new version must correct it.
+        cut = self.uuids["pos_cut_after_tool.jsonl"]
+        state = self.ledger.load_state()
+        state["sessions"][cut].update(verdict="clean", reason="tool_use_after_final", item_id=None)
+        self.ledger.save_state(state)
+        stale_classifier(self.ledger, 3)
         with mock.patch.object(transcript, "parse_transcript", wraps=transcript.parse_transcript) as pt:
             detector.scan(self.cfg, self.ledger, at(timedelta(hours=1)))
         parsed = {Path(c.args[0]).name[:-len(".jsonl")] for c in pt.call_args_list}
-        sessions = self.ledger.load_state()["sessions"]
-        for name in ("pos_limit_meta.jsonl", "auto_sdk_cli_question.jsonl"):
-            self.assertNotIn(self.uuids[name], parsed)
-        for uuid, rec in sessions.items():  # clean for another reason (answered, continued): left alone
-            if rec.get("verdict") == "clean" and rec.get("reason") != "no_question":
-                self.assertNotIn(uuid, parsed)
-        # v3 (contract 16.10): a plain clean ending is re-read once, it may be a hand-off now
-        self.assertIn(self.uuids["neg_qa_session.jsonl"], parsed)
+        self.assertNotIn(self.uuids["auto_sdk_cli_question.jsonl"], parsed)  # automated: left alone
+        rec = self.ledger.load_state()["sessions"][cut]
+        self.assertEqual((rec["verdict"], rec["reason"]), ("cut_off", "result_no_reply"))
+        self.assertTrue(self.item_for(cut)["title"].endswith("cut off mid-task"))
 
 
 class TempFolderTests(unittest.TestCase):

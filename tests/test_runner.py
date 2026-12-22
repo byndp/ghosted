@@ -483,6 +483,15 @@ class SweepTests(Base):
         text = runner.sweep(self.cfg, NOW + timedelta(hours=1))
         self.assertIn("last run ok (10:05 AM)", text)
 
+    def test_a_deleted_session_offers_no_command(self) -> None:
+        self.assertIn("claude --resume", runner.sweep(self.cfg, NOW))
+        for path in Path(self.cfg.projects_dir).glob("*/*.jsonl"):
+            path.unlink()
+        text = runner.sweep(self.cfg, NOW + timedelta(hours=1))
+        self.assertIn("## Interrupted (2)", text)
+        self.assertIn("nothing to resume here", text)
+        self.assertNotIn("claude --resume", text)
+
     def test_no_scan(self) -> None:
         with mock.patch.object(detector, "scan", side_effect=AssertionError("must not scan")):
             text = runner.sweep(self.cfg, NOW, scan=False)

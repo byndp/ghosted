@@ -77,7 +77,18 @@ def ran_le_add(command: Any) -> bool:
 
 # Tools that put a question to the person through Claude Code's UI (contract section 7 rule 4). A
 # session whose last tool use is one of these, with no tool_result for it, ended waiting on an answer.
-PENDING_QUESTION_TOOLS = frozenset(("AskUserQuestion", "ExitPlanMode"))
+PLAN_TOOL = "ExitPlanMode"
+PENDING_QUESTION_TOOLS = frozenset(("AskUserQuestion", PLAN_TOOL))
+
+# How a last turn was left unfinished (contract 16.23).
+CUT_PROMPT = "no_reply"          # a human prompt nothing answered
+CUT_TOOL = "tool_no_result"      # a tool call with no result: killed, or a permission prompt left open
+CUT_RESULT = "result_no_reply"   # a tool result Claude never went on from
+# System entries Claude Code writes when a turn is over. Their presence proves the turn ended; their
+# absence proves nothing (about 1 finished turn in 10 on the author's Mac has no turn_duration).
+TURN_END_SUBTYPES = frozenset(("turn_duration", "stop_hook_summary"))
+REFUSED_PREFIX = "The user doesn't want to proceed"
+SYNTHETIC_MODEL ="<synthetic>"  # message.model of entries Claude Code writes itself (error banners)
 
 # Entry types Claude Code writes that are known metadata (observed 2026-11-08, contract 16.6). A type
 # that is neither conversation nor listed here (or under a listed prefix) is counted in
@@ -191,6 +202,16 @@ class SessionSummary:
                         ``pending_tool`` is: AskUserQuestion ``questions[0].question`` plus
                         " (+N more)", or legacy ``question``; ExitPlanMode the first plan line with its
                         leading ``#``/``-``/``*``/spaces stripped. None when absent or not text.
+      cut_off           how the last turn was left unfinished (contract 16.23): CUT_PROMPT (a prompt
+                        with no reply), CUT_TOOL (a tool call with no result), CUT_RESULT (a tool
+                        result with no reply), else None. The user's own interrupt, a later reply
+                        and an end-of-turn system entry all clear it.
+      cut_ts            timestamp of the entry that left it so
+      final_synthetic   the final text's entry was written by Claude Code, not a model: True, False,
+                        or None when the entry names no model
+      last_entrypoint   the last ``entrypoint`` of the last turn
+      first_entrypoint  the session's first ``entrypoint``
+      interrupted       the user ended the last turn themselves (Esc, or by refusing a tool call)
     Drift counters (contract 16.6), over the lines decoded (head + final tail window, each once):
       lines_read           non-blank physical lines, bad JSON included
       conversation_entries entries whose type is in CONVERSATION_TYPES (sidechains included)
@@ -222,6 +243,12 @@ class SessionSummary:
     pending_question: Optional[str] = field(default=None, repr=False)
     # A Bash `ghosted add` ran after the last human turn (contract 16.10): the hand-off was registered.
     le_add_last_turn: bool = False
+    cut_off: Optional[str] = None
+    cut_ts: Optional[str] = None
+    final_synthetic: Optional[bool] = None
+    last_entrypoint: Optional[str] = None
+    first_entrypoint: Optional[str] = None
+    interrupted: bool = False
     # compare=False: the drift counters describe how much was read, which depends on the window size
     # (TAIL_START_BYTES, HEAD_LINES, head=False), while ``==`` means "the same account of how the
     # session ended" and is window-independent (tests compare readers across window sizes). The
@@ -253,6 +280,8 @@ class SessionSummary:
             "head_human_turns": self.head_human_turns,
             "final_resets_at": self.final_resets_at,
             "has_pending_question": self.pending_question is not None,
+            "cut_off": self.cut_off,
+            "cut_ts": self.cut_ts,
             "lines_read": self.lines_read,
             "conversation_entries": self.conversation_entries,
             "unknown_types": dict(self.unknown_types),
@@ -458,6 +487,37 @@ def _resets_at(quota: Any) -> Optional[int]:
     return None
 
 
+def _refused(entry: Dict[str, Any]) -> bool:
+    """A tool result Claude Code writes when the user turns a tool call down."""
+    msg = entry.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    for block in content if isinstance(content, list) else ():
+        if _type(block) == "tool_result" and block.get("is_error") is True:
+            body = block.get("content")
+            if isinstance(body, list):
+                body = next((b.get("text") for b in body if _type(b) == "text"), None)
+            if isinstance(body, str) and (body.lstrip().startswith(REFUSED_PREFIX) or _INTERRUPT_RE.search(body[:200])):
+                return True
+    return False
+
+
+def _synthetic(entry: Dict[str, Any]) -> Optional[bool]:
+    """Whether Claude Code wrote this assistant entry itself; None when it names no model."""
+    msg = entry.get("message")
+    model = _nonblank_str(msg.get("model")) if isinstance(msg, dict) else None
+    return None if model is None else model == SYNTHETIC_MODEL
+
+
+def _message_id(entry: Dict[str, Any]) -> Optional[str]:
+    msg = entry.get("message")
+    return _nonblank_str(msg.get("id")) if isinstance(msg, dict) else None
+
+
+def _stop_reason(entry: Dict[str, Any]) -> Optional[str]:
+    msg = entry.get("message")
+    return _nonblank_str(msg.get("stop_reason")) if isinstance(msg, dict) else None
+
+
 def _tool_use_ref(block: Dict[str, Any]) -> Tuple[str, Optional[str]]:
     name = block.get("name")
     tid = block.get("id")
@@ -549,7 +609,7 @@ class _Drift:
 
 
 class _Head:
-    __slots__ = ("cwd", "entrypoints", "version", "branch", "first_human", "human_turns")
+    __slots__ = ("cwd", "entrypoints", "version", "branch", "first_human", "first_entrypoint", "human_turns")
 
     def __init__(self) -> None:
         self.cwd: Optional[str] = None
@@ -557,6 +617,7 @@ class _Head:
         self.version: Optional[str] = None
         self.branch: Optional[str] = None
         self.first_human: Optional[str] = None
+        self.first_entrypoint: Optional[str] = None
         self.human_turns = 0
 
     def feed(self, raw_entry: Optional[Dict[str, Any]]) -> None:
@@ -568,6 +629,7 @@ class _Head:
         ep = _nonblank_str(entry.get("entrypoint"))
         if ep:
             self.entrypoints.add(ep)
+            self.first_entrypoint = self.first_entrypoint or ep
         if self.version is None:
             self.version = _nonblank_str(entry.get("version"))
         if self.branch is None:
@@ -581,7 +643,8 @@ class _Head:
 
 class _Tail:
     __slots__ = ("final", "human_after", "tool_after", "last_ts", "tool", "tool_open", "tool_input", "le_add",
-                 "human_seen", "le_adds")
+                 "human_seen", "cut", "cut_ts", "open_tools", "entrypoint",
+                 "questions", "stopped", "interrupted", "message", "entries")
 
     def __init__(self) -> None:
         self.final: Optional[Dict[str, Any]] = None
@@ -595,7 +658,43 @@ class _Tail:
         self.tool_input: Any = None  # that tool use's ``input`` (read only for pending_question)
         self.le_add = False  # a Bash `ghosted add` since the last human turn seen
         self.human_seen = False  # any human turn in the window (the last turn's start is in it)
-        self.le_adds = 0  # `ghosted add` calls seen (parse_lines locates the last one)
+        # The unfinished-turn state (contract 16.23). A final text resets all of it, and the window
+        # always holds everything from the final text on, so both readers agree.
+        self.cut: Optional[str] = None
+        self.cut_ts: Optional[str] = None
+        self.open_tools: Set[str] = set()  # ids of tool calls since the final text with no result
+        self.entrypoint: Optional[str] = None
+        self.questions: Dict[str, Any] = {}  # plans sent for approval with no answer yet: tool id -> input
+        self.stopped = False      # the turn is over; a result written late changes nothing
+        self.interrupted = False  # and the user is who ended it
+        self.message: Any = None  # the reply the open tool calls belong to
+        self.entries = 0
+
+    def _cut(self, how: Optional[str], ts: Optional[str]) -> None:
+        self.cut = how
+        self.cut_ts = ts if how is not None else None
+
+    def _results(self, entry: Dict[str, Any]) -> bool:
+        """Close the tool calls this entry answers; True when it holds any tool result."""
+        msg = entry.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        found = False
+        for block in content if isinstance(content, list) else ():
+            if _type(block) == "tool_result":
+                found = True
+                tid = block.get("tool_use_id")
+                if isinstance(tid, str):
+                    self.open_tools.discard(tid)
+                    self.questions.pop(tid, None)
+        return found
+
+    def _stop(self) -> None:
+        """The user ended the turn themselves (Esc, or by refusing a tool call)."""
+        self._cut(None, None)
+        self.stopped = self.interrupted = True
+        self.tool_open = False
+        self.open_tools = set()
+        self.questions = {}
 
     def feed(self, raw_entry: Optional[Dict[str, Any]]) -> None:
         entry = _conversation(raw_entry)
@@ -604,8 +703,17 @@ class _Tail:
         ts = _nonblank_str(entry.get("timestamp"))
         if ts:
             self.last_ts = ts
+        self.entrypoint = _nonblank_str(entry.get("entrypoint")) or self.entrypoint
         etype = _type(entry)
+        if etype == "system":
+            subtype = entry.get("subtype")
+            if isinstance(subtype, str) and subtype in TURN_END_SUBTYPES:
+                self._cut(None, None)
+                self.stopped = True  # a late result can't reopen a turn that ended
+            return
         if etype == "assistant":
+            self.entries += 1
+            message = _message_id(entry) or self.entries
             for block in _assistant_blocks(entry):
                 btype = _type(block)
                 if btype == "text":
@@ -621,9 +729,19 @@ class _Tail:
                             "resets_at": _resets_at(entry.get("quotaLimits")),
                             "cwd": _nonblank_str(entry.get("cwd")),
                             "branch": _nonblank_str(entry.get("gitBranch")),
+                            "synthetic": _synthetic(entry),
                         }
                         self.human_after = False
                         self.tool_after = False
+                        if self.open_tools and self.message == message:
+                            self._cut(CUT_TOOL, ts)   # words beside a tool call in one reply answer nothing
+                            continue
+                        # A reply that stopped to use a tool goes on: with nothing after it, it was
+                        # cut off before the tool call reached the file.
+                        self._cut(CUT_RESULT if _stop_reason(entry) == "tool_use" else None, ts)
+                        self.stopped = False  # interrupted stays until the user writes again
+                        self.questions = {}
+                        self.open_tools = set()
                         self.tool = None
                         self.tool_open = False
                         self.tool_input = None
@@ -634,33 +752,61 @@ class _Tail:
                         command = block["input"].get("command")
                         if ran_le_add(command):
                             self.le_add = True
-                            self.le_adds += 1
                     self.tool = _tool_use_ref(block)
                     self.tool_open = True
                     self.tool_input = block.get("input")
+                    if btype == "tool_use":  # server-side tools run inside the reply itself
+                        self.stopped = False
+                        self.message = message
+                        if self.tool[1] is not None:
+                            self.open_tools.add(self.tool[1])
+                            if self.tool[0] == PLAN_TOOL:
+                                self.questions[self.tool[1]] = block.get("input")
+                        self._cut(CUT_TOOL, ts)
+                elif btype in ("thinking", "redacted_thinking") and self.final is not None and self.cut is None \
+                        and not self.stopped:
+                    self._cut(CUT_RESULT, ts)  # it had begun to think on when it was cut off
             return
         if etype == "user" and self.tool_open and self.tool is not None and _answers(entry, self.tool[1]):
             self.tool_open = False
-        if etype in ("user", "attachment") and human_turn(entry) is not None:
+        if etype == "user" and self._results(entry):
+            if _refused(entry):
+                self._stop()  # the user said no to the tool call, which stops the turn
+            elif not self.stopped and not entry.get("isMeta") and not entry.get("isVisibleInTranscriptOnly"):
+                self._cut(CUT_TOOL if self.open_tools else CUT_RESULT, ts)
+        turn = human_turn(entry) if etype in ("user", "attachment") else None
+        if turn is not None:
+            if turn[0] == "interrupt":
+                self._stop()  # the user stopped it: nothing was cut off, and no question is left
+            else:
+                self.stopped = self.interrupted = False
+                self._cut(CUT_PROMPT, ts)
+            self.entrypoint = _nonblank_str(entry.get("entrypoint"))  # the last turn's, for both readers
             self.le_add = False
             self.human_seen = True
             if self.final is not None:
                 self.human_after = True
 
     def pending_tool(self) -> Optional[str]:
+        # A plan sent for approval beside other tool calls comes first, whatever became of those.
+        if self.questions:
+            return PLAN_TOOL
         if self.tool_open and self.tool is not None and self.tool[0] in PENDING_QUESTION_TOOLS:
             return self.tool[0]
         return None
 
     def pending_question(self) -> Optional[str]:
         tool = self.pending_tool()
-        return pending_question_text(tool, self.tool_input) if tool is not None else None
+        if tool is None:
+            return None
+        if self.questions:
+            return pending_question_text(tool, list(self.questions.values())[-1])
+        return pending_question_text(tool, self.tool_input)
 
     def complete(self) -> bool:
-        """Enough read: a final text, and either the last turn's start (a human turn) or a
-        registration already seen in it. Without the turn's start, an `ghosted add` early in a long last
-        turn would be missed, so the window keeps growing."""
-        return self.final is not None and self.last_ts is not None and (self.human_seen or self.le_add)
+        """Enough read: a final text, and the last turn's start (a human turn). Without it, an
+        `ghosted add` or a refusal early in a long last turn would be missed, so the window keeps growing."""
+        return self.final is not None and self.last_ts is not None and self.human_seen
 
 
 def _summary(uuid: str, path: Optional[str], size: int, mtime: Optional[float], head: _Head, tail: _Tail,
@@ -690,10 +836,101 @@ def _summary(uuid: str, path: Optional[str], size: int, mtime: Optional[float], 
         final_resets_at=final.get("resets_at"),
         pending_question=tail.pending_question(),
         le_add_last_turn=bool(tail.le_add),
+        cut_off=tail.cut,
+        cut_ts=tail.cut_ts,
+        final_synthetic=final.get("synthetic"),
+        last_entrypoint=tail.entrypoint,
+        first_entrypoint=head.first_entrypoint,
+        interrupted=tail.interrupted,
         lines_read=drift.lines,
         conversation_entries=drift.conversation,
         unknown_types=dict(drift.unknown),
     )
+
+
+# --------------------------------------------------------------------------- plan steps
+
+# A line that can change the task list holds one of these; every other line is skipped undecoded.
+_STEP_MARKS = (b'"TaskCreate"', b'"TaskUpdate"', b'"TodoWrite"', b'"task"')
+_DONE_STATUSES = frozenset(("completed", "deleted", "cancelled"))
+
+
+def _step_done(status: Any) -> bool:
+    return isinstance(status, str) and status in _DONE_STATUSES
+
+
+def _failed_ids(entry: Dict[str, Any]) -> Set[str]:
+    msg = entry.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    return {b["tool_use_id"] for b in (content if isinstance(content, list) else ())
+            if _type(b) == "tool_result" and b.get("is_error") is True and isinstance(b.get("tool_use_id"), str)}
+
+
+def plan_steps(path: Union[str, "os.PathLike[str]"]) -> Optional[Tuple[int, int]]:
+    """``(open, total)`` steps of the session's last task list, or None when it never had one
+    (contract 16.23). Counts only: a step's text is never kept.
+
+    ``TodoWrite`` carries the whole list each time. ``TaskCreate`` adds one step, whose id is in the
+    result (``toolUseResult.task.id``), and ``TaskUpdate`` changes one by ``taskId``. Steps can sit
+    anywhere in the file, so all of it is read, but only lines with a step mark are decoded.
+    Raises OSError like the other readers.
+    """
+    todo: Optional[Tuple[int, int]] = None
+    newest = ""                   # "todo" or "task": a session that used both tools: the list it used last counts
+    writing: Dict[str, Any] = {}  # TodoWrite call -> the state before it, until its result
+    updating: Dict[str, Tuple[str, str]] = {}  # TaskUpdate call -> (task id, status), until its result
+    tasks: Dict[str, bool] = {}   # id -> still open
+    creating: Set[str] = set()    # TaskCreate calls waiting for their result
+    with open(os.fspath(path), "rb") as f:
+        for raw in f:
+            if not (any(mark in raw for mark in _STEP_MARKS) or ((updating or writing) and b'"tool_result"' in raw)):
+                continue
+            entry = _conversation(_decode(raw))
+            if entry is None:
+                continue
+            if _type(entry) == "assistant":
+                for block in _assistant_blocks(entry):
+                    if _type(block) != "tool_use":
+                        continue
+                    name, given = block.get("name"), block.get("input")
+                    given = given if isinstance(given, dict) else {}
+                    if name == "TodoWrite" and isinstance(given.get("todos"), list):
+                        if isinstance(block.get("id"), str):
+                            writing[block["id"]] = (todo, newest)
+                        states = [t.get("status") for t in given["todos"] if isinstance(t, dict)]
+                        todo = (sum(1 for s in states if not _step_done(s)), len(states))
+                        newest = "todo"
+                    elif name == "TaskCreate" and isinstance(block.get("id"), str):
+                        creating.add(block["id"])
+                    elif name == "TaskUpdate" and isinstance(block.get("id"), str) \
+                            and isinstance(given.get("status"), str):
+                        updating[block["id"]] = (str(given.get("taskId")), given["status"])
+            elif _type(entry) == "user":
+                failed = _failed_ids(entry)
+                for tid in [t for t in writing if _answers(entry, t)]:
+                    before = writing.pop(tid)
+                    if tid in failed:
+                        todo, newest = before
+                for tid in [t for t in updating if _answers(entry, t)]:
+                    number, status = updating.pop(tid)
+                    if number not in tasks or tid in failed:
+                        continue
+                    newest = "task"
+                    if status == "deleted":
+                        del tasks[number]
+                    else:
+                        tasks[number] = not _step_done(status)
+                result = entry.get("toolUseResult")
+                task = result.get("task") if isinstance(result, dict) else None
+                if not isinstance(task, dict) or task.get("id") is None:
+                    continue
+                for tid in [t for t in creating if _answers(entry, t)]:
+                    creating.discard(tid)
+                    tasks[str(task["id"])] = True
+                    newest = "task"
+    if newest == "task":
+        return (sum(tasks.values()), len(tasks)) if tasks else None
+    return todo if todo is not None and todo[1] else None
 
 
 # --------------------------------------------------------------------------- readers
@@ -743,23 +980,18 @@ def parse_lines(
             h.feed(entry)
     t = _Tail()
     last_final = last_ts = -1  # the last line holding a final text / a main-chain timestamp
-    last_human = last_le_add = -1  # the last human turn / the last `ghosted add` after it
+    last_human = -1  # the last human turn
     for i, entry in enumerate(entries):
         before = t.final
-        adds_before = t.le_adds
         t.feed(entry)
         if t.final is not before:
             last_final = i
         conv = _conversation(entry)
         if conv is not None and _nonblank_str(conv.get("timestamp")):
             last_ts = i
-        if t.le_adds != adds_before:
-            last_le_add = i
         if conv is not None and _type(conv) in ("user", "attachment") and human_turn(conv) is not None:
             last_human = i
-    # _Tail.complete also needs the last turn's start (or an `ghosted add` inside that turn) in the window.
-    turn = last_le_add if last_le_add > last_human else last_human
-    needed = min(last_final, last_ts, turn) if min(last_final, last_ts, turn) >= 0 else -1
+    needed = max(-1, min(last_final, last_ts, last_human))  # what _Tail.complete needs in the window
     first_tail = _tail_window_first_line(line_list, byte_lens, needed)
     head_n = min(HEAD_LINES, len(line_list)) if head else 0
     d = _Drift()

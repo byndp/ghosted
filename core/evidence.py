@@ -28,7 +28,8 @@ from core import sanitize
 
 ENDING_LIMIT = "ended on usage limit"
 ENDING_QUESTION = "ended on an open question"
-ENDINGS = {"usage_limit": ENDING_LIMIT, "open_question": ENDING_QUESTION}
+ENDING_CUT = "cut off mid-task"
+ENDINGS = {"usage_limit": ENDING_LIMIT, "open_question": ENDING_QUESTION, "cut_off": ENDING_CUT}
 SEP = " · "
 
 NOT_A_REPO = "not a git repo"

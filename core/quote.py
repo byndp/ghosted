@@ -50,7 +50,7 @@ def extract(summary: Any, verdict: Any, reason: Any, limit: int = DEFAULT_LIMIT,
             handoff_patterns: Any = None) -> Optional[str]:
     """The quote for one ending, masked and at most ``limit`` code points, or None. A hand-off
     quotes the sentence holding its last match (``handoff_patterns`` as the classifier used)."""
-    if verdict == C.USAGE_LIMIT or reason in (C.LIMIT_META, C.LIMIT_TEXT, C.RATE_LIMIT):
+    if verdict in (C.USAGE_LIMIT, C.CUT_OFF) or reason in (C.LIMIT_META, C.LIMIT_TEXT, C.RATE_LIMIT):
         return None
     try:
         limit = int(limit)

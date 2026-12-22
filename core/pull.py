@@ -35,7 +35,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple
 
-from core import classify, detector, evidence, timeutil, touches
+from core import agents, classify, detector, evidence, retention, timeutil, touches, transcript
 from core import ledger as ledger_mod
 from core import quote as quote_mod
 
@@ -46,8 +46,8 @@ MAX_DAYS = 3650
 OLDER_DAYS = 30         # in a longer window, rows older than this sit under their own heading
 RECEIPT_ADDRESS = "github.com/byndp/ghosted"   # the last line of `ghosted receipt` (16.20)
 # What an empty report says it looked for (the waiting tier, contract 16.1), in plain words.
-ALL_CLEAR_LOOKED_FOR = ("unanswered questions, usage-limit cut-offs, plans waiting for approval, "
-                        "blocked background sessions")
+ALL_CLEAR_LOOKED_FOR = ("unanswered questions, sessions cut off mid-task, usage limits, plans waiting for "
+                        "approval, blocked background sessions")
 MEASURE_REPORT = "report"
 VIA = ("cli", "skill")
 
@@ -67,10 +67,13 @@ KIND_LIMIT = "usage_limit"
 KIND_BLOCKED = "agent_blocked"
 KIND_SOFT = "soft"
 KIND_DUE = "due"
+KIND_CUT = "cut_off"         # killed mid-turn: a crash, a closed laptop, a killed terminal (16.23)
+KIND_STEPS = "open_steps"    # ended normally with plan steps still open; its own section (16.25)
 REASON_BLOCKED = "agent_blocked"
+REASON_FAILED = "agent_failed"
 
-GLYPHS = {KIND_QUESTION: "?", KIND_ASK_USER: "?", KIND_PLAN: "▤", KIND_LIMIT: "⏸",
-          KIND_BLOCKED: "●", KIND_DUE: "◷", KIND_SOFT: "·"}
+GLYPHS = {KIND_QUESTION: "?", KIND_ASK_USER: "?", KIND_PLAN: "▤", KIND_LIMIT: "⏸", KIND_CUT: "✂",
+          KIND_BLOCKED: "●", KIND_DUE: "◷", KIND_SOFT: "·", KIND_STEPS: "☐"}
 
 _AUTO = object()
 _WINDOW_RE = re.compile(r"(\d{1,4})d")
@@ -106,12 +109,13 @@ def parse_window(text: Any) -> Tuple[str, int]:
     return "%dd" % days, days
 
 
-def session_mtimes(cfg: Any) -> List[float]:
-    """When each session file was last written (stat calls only; nothing is read). Never raises."""
+def session_files(cfg: Any) -> Dict[str, float]:
+    """``{session id: when its file was last written}`` (stat calls only; nothing is read).
+    Never raises."""
     try:
-        return [st.st_mtime for _, _, st in detector.enumerate_sessions(cfg)]
+        return {sid: st.st_mtime for sid, _, st in detector.enumerate_sessions(cfg)}
     except Exception:  # noqa: BLE001 - no history to offer; the report still prints
-        return []
+        return {}
 
 
 def days_back_to(mtime: float, now: datetime, tz: str) -> int:
@@ -272,8 +276,13 @@ class Report:
         self.scan = "skipped"
         self.history_missing: Optional[str] = None      # projects_dir, when that folder does not exist
         self.scan_errors = 0
+        self.marks = False   # keep the row glyphs with --plain too: ``markdown`` finds the rows by them
+        self.live: Optional[Dict[str, Any]] = None      # what `claude agents` said; None = no answer
+        self.records: Dict[str, Dict[str, Any]] = {}    # the detector's record per session
         self.drift: Optional[Dict[str, Any]] = None
         self.rows: List[Dict[str, Any]] = []
+        self.plans: List[Dict[str, Any]] = []           # ended normally, plan steps open (16.25)
+        self.retention = retention.Policy(None, None)   # when Claude Code deletes sessions (16.24)
         self.quiet_projects = 0
         self.projects_checked = 0                       # projects with a checked session in the window
         self.unsaved: List[Dict[str, Any]] = []         # Unsaved work rows (contract 16.9)
@@ -291,6 +300,12 @@ class Report:
     @property
     def soft(self) -> List[Dict[str, Any]]:
         return [r for r in self.rows if r["tier"] == classify.SOFT]
+
+    @property
+    def expiring(self) -> List[Dict[str, Any]]:
+        """Waiting sessions Claude Code deletes within ``retention.SOON_DAYS``, soonest first."""
+        return sorted((r for r in self.waiting if r.get("_soon")),
+                      key=lambda r: (r["deletes_at"], r["project"].lower(), r["session_uuid"] or ""))
 
     # -- transcripts, re-read only for the rows ------------------------------------------------------
 
@@ -313,8 +328,6 @@ class Report:
             path = self.path_of(uuid)
             if path is not None:
                 try:
-                    from core import transcript
-
                     found = transcript.parse_transcript(path)
                 except Exception:  # noqa: BLE001 - a file that vanished or broke: no quote
                     found = None
@@ -333,6 +346,8 @@ class Report:
             summary = self.summary(row.get("session_uuid"))
             if summary is None:
                 continue
+            if summary.cut_off and not summary.pending_tool:
+                continue    # its last words are not the question (the hook saw it, the file did not)
             try:
                 text = quote_mod.extract(summary, row.get("_verdict"), row.get("_quote_reason"),
                                          handoff_patterns=getattr(self.cfg, "handoff_patterns", None))
@@ -376,7 +391,10 @@ def _git_row_fields(facts: Optional[Mapping[str, Any]], cwd: Optional[str]) -> D
 
 class _Gather:
     def __init__(self, cfg: Any, ledger: Any, now: datetime, report: Report,
-                 live: Optional[Dict[str, Any]], project: Optional[str]) -> None:
+                 live: Optional[Dict[str, Any]], project: Optional[str],
+                 mtimes: Optional[Mapping[str, float]] = None) -> None:
+        self.mtimes = mtimes or {}   # session id -> its file's mtime; absent = no such file now
+        self.newest = max(self.mtimes.values()) if self.mtimes else None
         self.cfg = cfg
         self.ledger = ledger
         self.now = now
@@ -408,9 +426,26 @@ class _Gather:
     def live_class(self, uuid: str) -> Optional[str]:
         if not self.live:
             return None
-        from core import agents
-
         return agents.classify_live(self.live.get(uuid))
+
+    def live_ended(self, uuid: str) -> Optional[str]:
+        """``failed`` / ``stopped`` when `claude agents` says so for a background session."""
+        entry = (self.live or {}).get(uuid)
+        state = getattr(entry, "state", None)
+        return state if state in agents.ENDED_STATES else None
+
+    def desktop(self, uuid: str, rec: Any) -> bool:
+        if isinstance(rec, Mapping) and rec.get("verdict") is not None:
+            return rec.get("desktop") is True
+        return detector.is_desktop(self.r.summary(uuid))
+
+    def deletes_at(self, uuid: str, rec: Any) -> Optional[datetime]:
+        """When Claude Code may delete this session's file (contract 16.24), or None."""
+        return retention.deletes_at(self.r.retention, self.mtimes.get(uuid), self.desktop(uuid, rec), self.newest)
+
+    def soon(self, when: Optional[datetime]) -> bool:
+        left = retention.days_left(when, self.now)
+        return left is not None and left <= retention.SOON_DAYS
 
     def item_state(self, item: Optional[Mapping[str, Any]]) -> str:
         """open | handled for a row's item (None = no item yet: open)."""
@@ -463,12 +498,18 @@ class _Gather:
         active: Set[str] = set()
         projects_checked: Set[str] = set()
         rows: List[Dict[str, Any]] = []
+        plans: List[Dict[str, Any]] = []
 
         def item_for(uuid: str, rec: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
             iid = rec.get("item_id")
-            if isinstance(iid, str) and iid in items:
+            # After a sync the number can belong to another item (contract 4): the session decides.
+            if isinstance(iid, str) and iid in items and items[iid].get("session_uuid") == uuid:
                 return items[iid]
             return by_session.get(uuid)
+
+        def put_away(uuid: str) -> bool:
+            """The user closed or snoozed this session's item: no other kind of row brings it back."""
+            return self.item_state(by_session.get(uuid)) == "handled"
 
         # Sessions the detector deferred as maybe active: counted, unless the platform says the
         # session is blocked on you right now.
@@ -505,12 +546,15 @@ class _Gather:
                 active.add(uuid)
                 self.active_checked += 1
                 continue
+            if put_away(uuid):
+                counts["handled"] += 1
+                continue
             cwd = entry.get("cwd") if isinstance(entry.get("cwd"), str) else None
             rows.append(self.make_row(
                 uuid=uuid, item=None, verdict=classify.USAGE_LIMIT,
                 reason=entry.get("reason") or classify.LIMIT_META, kind=KIND_LIMIT,
                 project=project, cwd=cwd, ended=ended, resets_at=entry.get("resets_at"),
-                hook=hook, deferred_limit=True))
+                hook=hook, deferred_limit=True, rec=entry))  # the deferral: the stored record is older
 
         for uuid, rec in sorted(sessions.items()):
             if not isinstance(rec, dict) or uuid in limit_deferred or uuid in active_deferred:
@@ -529,18 +573,53 @@ class _Gather:
             ended = _instant(rec.get("ended_at"))
             if ended is None:
                 continue
+            if uuid not in self.mtimes and not self.r.history_missing:
+                continue  # Claude Code deleted it: there is nothing left to resume
+            if verdict == classify.CUT_OFF:
+                ended = _instant(rec.get("cut_at")) or ended
             reason = rec.get("reason")
             resets_at = rec.get("resets_at")
             hook = stops.get(uuid)
             if hook and hook.get("event") == HOOK_LIMIT_EVENT and hook.get("verdict") == classify.USAGE_LIMIT \
-                    and hook["_at"] > ended and verdict != classify.USAGE_LIMIT:
+                    and hook["_at"] > ended and verdict != classify.USAGE_LIMIT \
+                    and reason not in (classify.PLAN_APPROVAL, classify.ASK_USER):  # those still wait on the user
                 # The transcript can lag the hook: the hook saw the limit. When the transcript
                 # already recorded the limit, its reason and reset time stay (the hook record
                 # lands a second or two after the error entry and knows no reset time).
                 verdict, reason, ended, resets_at = classify.USAGE_LIMIT, hook.get("reason") or classify.RATE_LIMIT, \
                     hook["_at"], None
             project = rec.get("project") if isinstance(rec.get("project"), str) else detector.UNKNOWN_PROJECT
-            if not self.in_window(ended) or not self.wanted(project):
+            if not self.wanted(project):
+                continue
+            if not self.in_window(ended):
+                # Older than the window, but Claude Code is about to delete it: listed all the same
+                # (contract 16.24), and counted only when it is.
+                live = self.live_class(uuid)
+                if ended > self.r.end or not self.soon(self.deletes_at(uuid, rec)):
+                    continue
+                item = item_for(uuid, rec)
+                if live == "waiting":
+                    row = None if self.blocked_handled(uuid, rec, item) else self.blocked_row(uuid, rec, item)
+                    if row is not None:
+                        row["_extra"] = True
+                        counts["checked"] += 1
+                        rows.append(row)
+                    continue
+                failed = self.live_ended(uuid) == "failed" and verdict in (classify.API_ERROR, classify.EMPTY)
+                if not (failed or verdict in classify.FLAGGED_VERDICTS) or live == "active":
+                    continue
+                if self.item_state(item) == "handled" or self.went_on(hook, verdict, ended):
+                    continue
+                row = self.make_row(uuid=uuid, item=None if failed else item, verdict=verdict,
+                                    reason=REASON_FAILED if failed else reason,
+                                    kind=KIND_CUT if failed else self.kind_of(verdict, reason), project=project,
+                                    cwd=rec.get("cwd") if isinstance(rec.get("cwd"), str) else None,
+                                    ended=ended, resets_at=resets_at, hook=hook, rec=rec,
+                                    open_in_terminal=live == "open")
+                if row["tier"] == classify.WAITING:
+                    row["_extra"] = True
+                    counts["checked"] += 1
+                    rows.append(row)
                 continue
             counts["checked"] += 1
             projects_checked.add(project)
@@ -558,29 +637,39 @@ class _Gather:
                 if row is not None:
                     rows.append(row)
                 continue
+            cwd = rec.get("cwd") if isinstance(rec.get("cwd"), str) else None
             if verdict not in classify.FLAGGED_VERDICTS:
+                failed = self.live_ended(uuid) == "failed" and verdict in (classify.API_ERROR, classify.EMPTY)
+                if (failed or _open_steps(rec)) and put_away(uuid):
+                    counts["handled"] += 1
+                elif failed:
+                    # Claude Code says the background session failed, and its transcript agrees that
+                    # nothing came of the last turn. No item, so no number.
+                    rows.append(self.make_row(uuid=uuid, item=None, verdict=verdict, reason=REASON_FAILED,
+                                              kind=KIND_CUT, project=project, cwd=cwd, ended=ended,
+                                              resets_at=None, hook=None, rec=rec))
+                elif verdict in (classify.CLEAN, classify.EMPTY) and _open_steps(rec):
+                    plans.append(self.make_row(uuid=uuid, item=None, verdict=verdict, reason=None,
+                                               kind=KIND_STEPS, project=project, cwd=cwd, ended=ended,
+                                               resets_at=None, hook=None, rec=rec, open_in_terminal=live == "open"))
                 continue
-            if hook and hook.get("event") == HOOK_STOP_EVENT and hook.get("verdict") == classify.CLEAN \
-                    and hook["_at"] > ended + timedelta(seconds=CLEAN_GRACE_SECONDS):
-                continue  # it went on and ended clean after what the transcript showed
+            if self.went_on(hook, verdict, ended):
+                continue
             if self.item_state(item) == "handled":
                 counts["handled"] += 1
                 continue
-            cwd = rec.get("cwd") if isinstance(rec.get("cwd"), str) else None
-            if verdict == classify.USAGE_LIMIT:
-                kind = KIND_LIMIT
-            elif reason == classify.ASK_USER:
-                kind = KIND_ASK_USER
-            elif reason == classify.PLAN_APPROVAL:
-                kind = KIND_PLAN
-            else:
-                kind = KIND_QUESTION
-            row = self.make_row(uuid=uuid, item=item, verdict=verdict, reason=reason, kind=kind,
-                                project=project, cwd=cwd, ended=ended, resets_at=resets_at, hook=hook,
-                                open_in_terminal=live == "open")
+            row = self.make_row(uuid=uuid, item=item, verdict=verdict, reason=reason,
+                                kind=self.kind_of(verdict, reason), project=project, cwd=cwd, ended=ended,
+                                resets_at=resets_at, hook=hook, open_in_terminal=live == "open", rec=rec)
+            if row["tier"] == classify.SOFT and _open_steps(rec):
+                # A polite sign-off hides nothing when steps are open: list it with the open plans.
+                row.update(kind=KIND_STEPS, n=None, id=None)
+                plans.append(row)
+                continue
             rows.append(row)
 
         rows.extend(self.due_rows(items))
+        self.r.plans = order(plans)
 
         counts["active"] = len(active)
         waiting_rows = [r for r in rows if r["tier"] == classify.WAITING]
@@ -593,6 +682,24 @@ class _Gather:
         self.r.quiet_projects = len(projects_checked - busy)
         self.r.projects_checked = len(projects_checked)
         self.r.rows = order(waiting_rows) + order(soft_rows)
+
+    @staticmethod
+    def kind_of(verdict: Any, reason: Any) -> str:
+        if verdict == classify.USAGE_LIMIT:
+            return KIND_LIMIT
+        if verdict == classify.CUT_OFF:
+            return KIND_CUT
+        return {classify.ASK_USER: KIND_ASK_USER, classify.PLAN_APPROVAL: KIND_PLAN}.get(reason, KIND_QUESTION)
+
+    @staticmethod
+    def went_on(hook: Optional[Mapping[str, Any]], verdict: Any, ended: datetime) -> bool:
+        """The hook saw the turn end after what the transcript showed: cleanly, or (a cut-off
+        session) at all, because a turn that ended was not cut off."""
+        if not hook or hook.get("event") != HOOK_STOP_EVENT:
+            return False
+        if verdict == classify.CUT_OFF and timeutil.not_before(hook["at"], ended):
+            return hook.get("verdict") != classify.OPEN_QUESTION  # a question it saw still waits
+        return hook.get("verdict") == classify.CLEAN and hook["_at"] > ended + timedelta(seconds=CLEAN_GRACE_SECONDS)
 
     def active_uuids(self) -> List[str]:
         """Every session running now: maybe-active deferrals (unless `claude agents` says it is
@@ -700,27 +807,34 @@ class _Gather:
                 cwd = cwd or summary.launch_cwd
                 ended = detector.ended_at(summary, self.now)
                 if deferred_active:
+                    path = self.r.path_of(uuid)   # the stored count is from before it went on
+                    steps = transcript.plan_steps(path) if path is not None else None
+                    rec = dict(rec, steps=list(steps) if steps else None)
                     verdict, reason = classify.classify(summary, getattr(self.cfg, "ignore_tail_patterns", ()),
                                                         getattr(self.cfg, "handoff_patterns", None))
         if project is None:
             project = detector.project_for(cwd, self.cfg)
         return self.make_row(uuid=uuid, item=item, verdict=verdict, reason=REASON_BLOCKED, kind=KIND_BLOCKED,
                              project=project, cwd=cwd, ended=ended or self.now, resets_at=None, hook=None,
-                             quote_reason=reason)
+                             quote_reason=reason, rec=rec,
+                             waiting_for=getattr((self.live or {}).get(uuid), "waiting_for", None))
 
     def make_row(self, *, uuid: str, item: Optional[Mapping[str, Any]], verdict: Any, reason: Any, kind: str,
                  project: str, cwd: Optional[str], ended: datetime, resets_at: Any, hook: Optional[Mapping[str, Any]],
                  open_in_terminal: bool = False, deferred_limit: bool = False,
-                 quote_reason: Any = None) -> Dict[str, Any]:
+                 quote_reason: Any = None, rec: Any = None, waiting_for: Optional[str] = None) -> Dict[str, Any]:
         facts = self.git(cwd)
-        if kind in (KIND_LIMIT, KIND_BLOCKED, KIND_ASK_USER, KIND_PLAN):
+        if kind in (KIND_LIMIT, KIND_BLOCKED, KIND_ASK_USER, KIND_PLAN, KIND_CUT, KIND_STEPS):
             tier = classify.WAITING
         else:
             tier = classify.tier(verdict, reason, self.direct, unsaved=evidence.unsaved(facts)) or classify.WAITING
             if tier == classify.SOFT:
                 kind = KIND_SOFT
         age_days, _ = _age(ended, self.now, self.tz)
-        resume = item.get("resume") if item and isinstance(item.get("resume"), str) else detector.resume_command(cwd, uuid)
+        desktop = self.desktop(uuid, rec)
+        resume, gone = detector.resume_now(cwd, uuid, desktop=desktop)
+        deletes = self.deletes_at(uuid, rec)
+        steps = rec.get("steps") if isinstance(rec, Mapping) and _open_steps(rec) else None
         source = "transcript"
         if hook is not None and hook["_at"] >= ended - timedelta(seconds=HOOK_SOURCE_SLACK):
             source = "hook"
@@ -737,8 +851,12 @@ class _Gather:
         row.update({
             "resets_at": resets_at if isinstance(resets_at, str) else None,
             "resume": resume, "open_in_terminal": bool(open_in_terminal), "source": source,
-            "due_at": None, "title": None,
-            "_key": uuid, "_verdict": verdict, "_quote_reason": quote_reason if quote_reason is not None else reason,
+            "due_at": None, "title": None, "folder_gone": gone, "desktop": desktop,
+            "deletes_at": timeutil.to_iso(deletes) if deletes else None,
+            "deletes_in_days": retention.days_left(deletes, self.now),
+            "open_steps": steps[0] if steps else None, "total_steps": steps[1] if steps else None,
+            "waiting_for": waiting_for, "live_ended": self.live_ended(uuid),
+            "_soon": self.soon(deletes), "_cwd": cwd, "_key": uuid, "_verdict": verdict, "_quote_reason": quote_reason if quote_reason is not None else reason,
             "_ended": ended, "_deferred_limit": deferred_limit,
         })
         return row
@@ -770,11 +888,18 @@ class _Gather:
                 "ended_at": None, "age_days": None, "uncommitted": None, "unpushed": None,
                 "branch_no_upstream": False, "not_git": False, "resets_at": None, "resume": None,
                 "open_in_terminal": False, "source": "ghosted add", "due_at": due,
+                "folder_gone": False, "desktop": False, "live_ended": None,
                 "title": one_line(item.get("local_title") or item.get("title") or ""),
                 "_key": item.get("id"), "_verdict": None, "_quote_reason": None, "_ended": created,
                 "_created": created, "_due_day": day,
             })
         return out
+
+
+def _open_steps(rec: Mapping[str, Any]) -> bool:
+    """The stored ``[open, total]`` plan steps (contract 16.25) hold an open one."""
+    steps = rec.get("steps")
+    return isinstance(steps, list) and len(steps) == 2 and all(_int(n) is not None for n in steps) and steps[0] > 0
 
 
 def order(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -825,7 +950,8 @@ def gather(cfg: Any, ledger: Any, now: Any = None, window: Optional[str] = None,
     name = window if window is not None else (FIRST_WINDOW if report.first_run else DEFAULT_WINDOW)
     report.window_name, report.days = parse_window(name)
     offer_older = report.first_run and window is None
-    mtimes = session_mtimes(cfg) if (report.window_name == ALL_WINDOW or offer_older) else []
+    files = session_files(cfg)
+    mtimes = list(files.values()) if (report.window_name == ALL_WINDOW or offer_older) else []
     if report.window_name == ALL_WINDOW:
         report.days = days_back_to(min(mtimes), when, report.tz) if mtimes else 1
     report.start = window_start(report.days, when, report.tz)
@@ -841,12 +967,24 @@ def gather(cfg: Any, ledger: Any, now: Any = None, window: Optional[str] = None,
         shown = str(cfg.projects_dir)
         report.history_missing = "~" + shown[len(home):] if shown.startswith(home + os.sep) else shown
 
+    report.retention = retention.policy(cfg)
+    newest = max(files.values()) if files else None
+    # Read back far enough to see every session about to be deleted, whatever the window (16.24).
+    # Which sessions are desktop ones is not known before they are read: both rules count here.
+    left = ((m, retention.days_left(retention.deletes_at(report.retention, m, desktop, newest), when))
+            for m in files.values() for desktop in (False, True))
+    soon = [m for m, days in left if days is not None and days <= retention.SOON_DAYS]
+    floor = report.start
+    if soon:
+        floor = min(floor, datetime.fromtimestamp(min(soon), timezone.utc) - timedelta(seconds=1))
+    if live is _AUTO:
+        live = agents.live(timeout=live_timeout)
     if scan:
         from core import runner
 
         with runner.run_lock(cfg) as held:
             if held:
-                result = detector.scan(cfg, ledger, when, since_floor=report.start)
+                result = detector.scan(cfg, ledger, when, since_floor=floor, live=lambda: live)
                 report.scan = "ok"
                 report.scan_errors = len(getattr(result, "errors", None) or ())
             else:
@@ -854,12 +992,13 @@ def gather(cfg: Any, ledger: Any, now: Any = None, window: Optional[str] = None,
     else:
         report.scan = "skipped"
 
-    if live is _AUTO:
-        from core import agents
-
-        live = agents.live(timeout=live_timeout)
     report.sources["agents"] = live is not None
-    gathered = _Gather(cfg, ledger, when, report, live if isinstance(live, dict) else None, project)
+    report.live = live if isinstance(live, dict) else None
+    state = ledger.load_state() or {}
+    report.records = dict(state.get("sessions") or {})
+    report.records.update((u, d) for u, d in (state.get("deferred_info") or {}).items()
+                          if isinstance(d, dict) and d.get("why") == detector.WHY_LIMIT)
+    gathered = _Gather(cfg, ledger, when, report, live if isinstance(live, dict) else None, project, files)
     gathered.run()
     # The touch index (contract 16.11): brought up to date with the scan, else as last saved.
     index = touches.update(cfg, when) if scan else touches.load(cfg)
@@ -977,7 +1116,10 @@ def unsaved_section(cfg: Any, ledger: Any, now: datetime, report: Report, active
             if sessions is None:
                 sessions = (ledger.load_state() or {}).get("sessions") or {}
             for uuid, _ in touches.ranked(owners.get("sessions") or {}):
-                resumes.append(detector.resume_command(launch_cwd(ledger, report, uuid, sessions), uuid))
+                known = sessions.get(uuid)
+                desktop = isinstance(known, dict) and known.get("desktop") is True
+                resumes.append(detector.resume_now(launch_cwd(ledger, report, uuid, sessions), uuid,
+                                                   desktop=desktop)[0])
         rows.append({
             "n": ledger_mod.id_number(item.get("id")), "id": item.get("id"), "project": check.project,
             "repo": repo, "uncommitted": uncommitted,
@@ -1027,7 +1169,19 @@ def _how(row: Mapping[str, Any], report: Report, plain: bool) -> str:
     if kind == KIND_PLAN:
         return "waiting for you to approve a plan"
     if kind == KIND_BLOCKED:
-        return "background session is blocked on you"
+        what = agents.WAITING_FOR.get(row.get("waiting_for") or "")
+        return "background session is blocked on you" + (": waiting for %s" % what if what else "")
+    if kind == KIND_CUT:
+        ended = row.get("live_ended")
+        if ended:
+            return "background session %s mid-task" % ("failed" if ended == "failed" else "was stopped")
+        if row.get("reason") == transcript.CUT_PROMPT:
+            return "you wrote, and no reply came back"
+        if row.get("reason") == transcript.CUT_TOOL:
+            return "cut off mid-task, or left at a permission prompt"
+        return "cut off mid-task"
+    if kind == KIND_STEPS:
+        return "ended with plan steps still open"
     if row.get("reason") == classify.SAVE_OFFER and row["tier"] == classify.WAITING:
         verb = report.save_verb(row) or "save the work"
         if plain:
@@ -1041,7 +1195,14 @@ def _how(row: Mapping[str, Any], report: Report, plain: bool) -> str:
 def _cost(row: Mapping[str, Any], report: Report, plain: bool) -> str:
     parts: List[str] = []
     now = report.generated_at
-    if row.get("not_git"):
+    left = row.get("deletes_in_days")
+    if left is not None and left <= retention.SHOW_DAYS:
+        parts.append(retention.label(left))
+    if row.get("open_steps"):
+        parts.append("%d of %s open" % (row["open_steps"], _plural(row["total_steps"], "plan step")))
+    if row.get("folder_gone"):
+        parts.append("its folder is gone, so this resumes it wherever you run it")
+    elif row.get("not_git"):
         parts.append("not tracked by git" if plain else "not a git repo")
     elif row.get("uncommitted") is not None:
         dirty = row["uncommitted"]
@@ -1103,7 +1264,7 @@ def _row_lines(row: Mapping[str, Any], report: Report, width: int, quotes: Optio
     n = row.get("n")
     num = ("%*d" % (width, n)) if isinstance(n, int) else " " * width
     glyph = GLYPHS.get(row["kind"], "?")
-    lead = "  %s " % num if plain else "  %s %s " % (num, glyph)
+    lead = "  %s " % num if plain and not report.marks else "  %s %s " % (num, glyph)
     indent = " " * len(lead)
     tz = report.tz
     now_day = timeutil.local_date(report.generated_at, tz)
@@ -1219,7 +1380,7 @@ def _unsaved_block(report: Report, width: int, plain: bool, debug: bool) -> List
     for row in rows:
         n = row.get("n")
         num = ("%*d" % (width, n)) if isinstance(n, int) else " " * width
-        lead = "  %s " % num if plain else "  %s ! " % num
+        lead = "  %s " % num if plain and not report.marks else "  %s ! " % num
         indent = " " * len(lead)
         lines.append("%s%s · %s" % (lead, one_line(row["project"]), " · ".join(unsaved_parts(row, report, plain))))
         lines.append(indent + ("To check it, paste: " if plain else "→ ") + one_line(row["_cmd"]))
@@ -1247,6 +1408,7 @@ def render_text(report: Report, quotes: bool = True, soft: bool = False, plain: 
     waiting = report.waiting
     soft_rows = report.soft
     shown = waiting + (soft_rows if soft else [])
+    expiring = report.expiring
     quote_map = report.load_quotes(shown) if quotes else None
     numbers = [r["n"] for r in shown + report.unsaved if isinstance(r.get("n"), int)]
     width = max([len(str(n)) for n in numbers] + [1])
@@ -1259,7 +1421,7 @@ def render_text(report: Report, quotes: bool = True, soft: bool = False, plain: 
     # is not a session you left hanging.
     reminders = [r for r in waiting if r["kind"] == KIND_DUE]
     ghosted = [r for r in waiting if r["kind"] != KIND_DUE]
-    all_clear = not ghosted and _can_vouch(report)
+    all_clear = not ghosted and not report.plans and _can_vouch(report)
 
     lines: List[str] = []
     due = " · %s due" % _plural(len(reminders), "reminder") if reminders else ""
@@ -1307,14 +1469,26 @@ def render_text(report: Report, quotes: bool = True, soft: bool = False, plain: 
         long_window = report.days > OLDER_DAYS
         old_rows = [r for r in waiting if long_window and isinstance(r.get("age_days"), int)
                     and r["age_days"] > OLDER_DAYS]
-        recent = [r for r in waiting if r not in old_rows]
+        old_rows = [r for r in old_rows if r not in expiring]
+        recent = [r for r in waiting if r not in old_rows and r not in expiring]
+        if expiring:
+            # About to be deleted by Claude Code: first, soonest first, whatever the window (16.24).
+            lines.append("Deleted soon (%d days or less left): %d" % (retention.SOON_DAYS, len(expiring)))
+            lines.extend(_block(expiring, report, width, quote_map, plain))
+            if recent:
+                lines.append("")
+                lines.append("Everything else waiting on you: %d" % len(recent))
         lines.extend(_block(recent, report, width, quote_map, plain))
         if old_rows:
-            if recent:
+            if recent or expiring:
                 lines.append("")
             lines.append("Older than %d days: %d" % (OLDER_DAYS, len(old_rows)))
             lines.extend(_block(old_rows, report, width, quote_map, plain))
     lines.append("")
+    if report.plans:
+        lines.append("Plan steps left open (nothing else waits on you there): %d" % len(report.plans))
+        lines.extend(_block(report.plans, report, width, None, plain))
+        lines.append("")
     lines.extend(_unsaved_block(report, width, plain, debug))
     if soft and soft_rows:
         lines.append("Soft (ended on a polite offer, probably fine): %d" % len(soft_rows))
@@ -1327,7 +1501,10 @@ def render_text(report: Report, quotes: bool = True, soft: bool = False, plain: 
         lines.append("Quiet: %s, nothing hanging." % _plural(report.quiet_projects, "project"))
     if c["also_open"]:
         lines.append("Also open: %s with no date soon (ghosted list)." % _plural(c["also_open"], "item"))
-    first = next((r["n"] for r in shown + report.unsaved if isinstance(r.get("n"), int)), None)
+    if any((r.get("deletes_in_days") or 0) <= retention.SHOW_DAYS and r.get("deletes_at") and not r.get("desktop")
+           for r in shown):
+        lines.extend(retention.advice(report.retention))
+    first = next((r["n"] for r in expiring + shown + report.unsaved if isinstance(r.get("n"), int)), None)
     if first is not None:
         if report.via == "skill":
             lines.append("Done with one? say: done %d · snooze %d 3d · dismiss %d" % (first, first, first))
@@ -1373,8 +1550,10 @@ def _span(report: Report) -> str:
 def render_receipt(report: Report) -> str:
     """The numbers of one report and nothing else, made to be posted (contract 16.20): no project
     name, no session id, no quote, no title, no path. Reminders are left out; soft rows too."""
-    c = report.counts
-    ghosted = [r for r in report.waiting if r["kind"] != KIND_DUE]
+    # Only the window's own sessions: an older one listed because it is about to go is not in it.
+    extra = sum(1 for r in report.waiting if r.get("_extra"))
+    c = dict(report.counts, checked=report.counts["checked"] - extra)
+    ghosted = [r for r in report.waiting if r["kind"] != KIND_DUE and not r.get("_extra")]
     start_day = timeutil.local_date(report.start, report.tz)
     end_day = timeutil.local_date(report.end, report.tz)
     span = _span(report)
@@ -1387,7 +1566,7 @@ def render_receipt(report: Report) -> str:
         ages = [r["age_days"] for r in ghosted if isinstance(r.get("age_days"), int)]
         longest = " · longest wait %s" % _plural(max(ages), "day") if ages and max(ages) > 0 else ""
         lines.append("%d ghosted%s" % (len(ghosted), longest))
-    elif _can_vouch(report):
+    elif c["checked"] and _can_vouch(report):
         lines.append("0 ghosted ✓")
     else:
         lines.append("0 ghosted")
@@ -1416,7 +1595,9 @@ def flat(text: str) -> str:
 _RESET, _BOLD, _DIM = "\x1b[0m", "\x1b[1m", "\x1b[2m"
 _GREEN, _YELLOW, _BOLD_YELLOW, _BOLD_CYAN = "\x1b[32m", "\x1b[33m", "\x1b[1;33m", "\x1b[1;36m"
 _GLYPH_COLORS = {"?": _BOLD_YELLOW, "⏸": "\x1b[1;31m", "▤": "\x1b[1;35m", "●": "\x1b[1;34m",
+                 "✂": "\x1b[1;31m", "☐": _DIM,
                  "◷": _BOLD_YELLOW, "!": _BOLD_YELLOW, "·": _DIM}
+_HEADINGS = ("Older than", "Deleted soon", "Everything else waiting", "Plan steps left open")
 _HEADER_RE = re.compile(r"^(GHOSTED)(.*?)(\d+ waiting on you(?: · \d+ reminders? due)?|\d+ reminders? due)?"
                         r"(\s+\(.*\))?$")
 _RULE_RE = re.compile(r"^(\S.*?) (─{4,})$")
@@ -1462,7 +1643,9 @@ def _color_line(line: str) -> str:
         return indent + _DIM + body + _RESET
     if body.startswith("⚠"):
         return _YELLOW + body + _RESET
-    if body.startswith("Older than"):
+    if body.startswith("Deleted soon"):
+        return _BOLD_YELLOW + body + _RESET
+    if body.startswith(_HEADINGS):
         return _BOLD + body + _RESET
     if body.startswith(("Nothing waiting", "No session is waiting", "✓")):
         return _GREEN + body + _RESET
@@ -1472,7 +1655,9 @@ def _color_line(line: str) -> str:
 # ---- Markdown, for Claude Code (contract 16.17) ---------------------------------------------------
 
 _MD_SPECIAL = re.compile(r"([\\`*_\[\]<>#|~])")
-_MD_ROW_RE = re.compile(r"^\s+(\d+) (?:[?⏸▤●◷·!] )?(.*)$")
+_MD_ROW_RE = re.compile(r"^\s+(\d+) (?:[?⏸▤●◷·!✂☐] )?(.*)$")
+_MD_GLYPH_ROW_RE = re.compile(r"^\s+(\d+) [?⏸▤●◷·!✂☐] (.*)$")
+_MD_BARE_RE = re.compile(r"^\s+[?⏸▤●◷·!✂☐] (.*)$")
 _MD_PASTE = "To pick it back up, paste: "
 
 
@@ -1502,7 +1687,10 @@ def markdown(text: str) -> str:
     lines = text.split("\n")
     # A row's number is right-aligned, so every row head's number ends in the same column; a fact
     # line that happens to start with a number ("23 uncommitted") starts to the right of it.
-    ends = [m.end(1) for m in (_MD_ROW_RE.match(ln) for ln in lines) if m]
+    # Rows carry a glyph (all but --plain): then a line without one is never a row head.
+    glyphs = any(_MD_GLYPH_ROW_RE.match(ln) or _MD_BARE_RE.match(ln) for ln in lines)
+    row_re = _MD_GLYPH_ROW_RE if glyphs else _MD_ROW_RE
+    ends = [m.end(1) for m in (row_re.match(ln) for ln in lines) if m]
     number_end = min(ends) if ends else -1
 
     def blank() -> None:
@@ -1535,10 +1723,14 @@ def markdown(text: str) -> str:
             continue
         indented = line[:1] == " "
         if indented:
-            m = _MD_ROW_RE.match(line)
+            m = row_re.match(line)
             if m and m.end(1) == number_end:
                 flush()
                 row = {"head": "**%s** · %s" % (m.group(1), md_escape(" ".join(m.group(2).split()))),
+                       "facts": [], "quotes": [], "commands": [], "notes": []}
+            elif _MD_BARE_RE.match(line):       # a row with no item yet has no number
+                flush()
+                row = {"head": md_escape(" ".join(_MD_BARE_RE.match(line).group(1).split())),
                        "facts": [], "quotes": [], "commands": [], "notes": []}
             elif row is None:
                 out.append(md_escape(body))
@@ -1568,7 +1760,7 @@ def markdown(text: str) -> str:
             blank()
             out.append("### " + md_escape(m.group(1)))
             continue
-        if body.startswith("Older than") or (body.startswith("Soft (") and "→" not in body):
+        if body.startswith(_HEADINGS) or (body.startswith("Soft (") and "→" not in body):
             blank()
             out.append("**%s**" % md_escape(body))
         elif body.startswith(("Nothing waiting", "No session is waiting", "✓", "⚠", "Another scan")) or " Claude sessions are changing " in body:
@@ -1600,7 +1792,8 @@ def colorize(text: str) -> str:
 
 ROW_FIELDS = ("n", "id", "kind", "tier", "reason", "project", "session_uuid", "ended_at", "age_days",
               "uncommitted", "unpushed", "branch_no_upstream", "not_git", "resets_at", "resume",
-              "open_in_terminal", "source", "due_at", "title")
+              "open_in_terminal", "source", "due_at", "title", "deletes_at", "deletes_in_days",
+              "folder_gone", "desktop", "open_steps", "total_steps", "waiting_for", "live_ended")
 
 
 UNSAVED_FIELDS = ("n", "id", "project", "repo", "uncommitted", "uncommitted_since", "unpushed",
@@ -1630,6 +1823,8 @@ def as_dict(report: Report, quotes: bool = False) -> Dict[str, Any]:
         "scan": report.scan,
         "drift": report.drift,
         "rows": rows,
+        "plans": [{k: r.get(k) for k in ROW_FIELDS} for r in report.plans],
+        "retention": {"days": report.retention.days, "desktop_days": report.retention.desktop_days},
         "quiet_projects": report.quiet_projects,
         "unsaved": [{k: r.get(k) for k in UNSAVED_FIELDS} for r in report.unsaved],
         "shared_now": [{"project": s["project"], "repo": s["repo"], "sessions": s["sessions"]}

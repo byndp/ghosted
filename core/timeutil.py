@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, timedelta, timezone, tzinfo
-from typing import Dict, Optional, Union
+from typing import Any, Dict, Optional, Union
 
 from zoneinfo import ZoneInfo
 
@@ -118,6 +118,19 @@ def to_iso(dt: datetime) -> str:
     """'2026-10-06T14:02:00Z': UTC, seconds precision (fractions are dropped). Naive = UTC."""
     u = _as_utc(dt)
     return "%04d-%02d-%02dT%02d:%02d:%02dZ" % (u.year, u.month, u.day, u.hour, u.minute, u.second)
+
+
+def to_iso_ms(dt: datetime) -> str:
+    """Like ``to_iso`` with milliseconds."""
+    return to_iso(dt)[:-1] + ".%03dZ" % (_as_utc(dt).microsecond // 1000)
+
+
+def not_before(at: Any, instant: datetime) -> bool:
+    """Whether the ISO time ``at`` is at or after ``instant``; one written without fractions is
+    compared by the second. Raises ValueError like ``parse_iso``."""
+    if isinstance(at, str) and "." not in at:
+        instant = instant.replace(microsecond=0)
+    return parse_iso(at) >= instant
 
 
 def parse_iso(value: Union[str, datetime]) -> datetime:

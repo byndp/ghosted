@@ -13,7 +13,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
-from core import timeutil
+from core import detector, timeutil
 
 GROUPS = ("due", "interrupted", "waiting", "unsaved", "later", "snoozed")
 GROUP_TITLES = {
@@ -173,10 +173,11 @@ def live_waiting(stops: Any, state: Any, now: Any, cfg: Any) -> List[Dict[str, A
         if verdict not in LIVE_VERDICTS:
             continue
         rec = sessions.get(sid) if isinstance(sessions.get(sid), Mapping) else None
+        processed = _instant(rec.get("processed_at")) if rec else None
+        waits = sid in deferred and isinstance(info.get(sid), Mapping) and info[sid].get("why") == "limit"
+        if processed is not None and at <= processed and not waits:
+            continue  # the detector has seen this ending (a session active since then went on after it)
         if sid not in deferred:
-            processed = _instant(rec.get("processed_at")) if rec else None
-            if processed is not None and at <= processed:
-                continue  # the detector has seen this ending
             if last_scan is not None and at <= last_scan:
                 continue  # a scan ran after this stop and did not defer the session
             if at < horizon:
@@ -278,8 +279,10 @@ def _item_lines(name: str, item: Mapping[str, Any], now: datetime, tz: Any) -> L
         if item.get("looks_resolved"):
             lines.append("  looks resolved")
         resume = item.get("resume")
-        if isinstance(resume, str) and resume.strip():
-            lines.append("  `%s`" % _one_line(resume))
+        if item.get("gone"):
+            lines.append("  " + detector.GONE_TEXT)
+        elif isinstance(resume, str) and resume.strip():
+            lines.append("  `%s`" % _one_line(detector.usable_resume(resume)))
     return lines
 
 

@@ -318,7 +318,7 @@ class FixtureParseTests(unittest.TestCase):
                                 self.assertEqual(parse_transcript(p), expected)
 
     def test_window_starting_exactly_on_each_line_boundary(self) -> None:
-        for name in ("pos_question_then_nonhuman.jsonl", "neg_malformed_lines.jsonl", "neg_question_then_tool_use.jsonl"):
+        for name in ("pos_question_then_nonhuman.jsonl", "neg_malformed_lines.jsonl", "pos_cut_after_tool.jsonl"):
             p = FIXTURES / name
             data = p.read_bytes()
             expected = by_lines(p)
@@ -378,8 +378,8 @@ class FixtureParseTests(unittest.TestCase):
         self.assertTrue(s.final_text and s.final_text.endswith("Should I publish the shorter one?"))
 
     def test_after_final_flags(self) -> None:
-        self.assertTrue(parse_transcript(FIXTURES / "neg_question_then_tool_use.jsonl").tool_use_after_final)
-        for name in ("neg_question_then_queued_human.jsonl", "neg_question_then_pasted_content.jsonl", "neg_interrupted_by_user.jsonl"):
+        self.assertTrue(parse_transcript(FIXTURES / "pos_cut_after_tool.jsonl").tool_use_after_final)
+        for name in ("pos_cut_queued_prompt.jsonl", "pos_cut_pasted_prompt.jsonl", "neg_interrupted_by_user.jsonl"):
             with self.subTest(fixture=name):
                 s = parse_transcript(FIXTURES / name)
                 self.assertTrue(s.human_after_final)
@@ -473,6 +473,7 @@ class LargeTranscriptTests(unittest.TestCase):
         s = parse_transcript(p)
         self.assertTrue(s.human_after_final)
         self.assertEqual(s, by_lines(p))
+        # the filler holds a turn_duration entry: the turn ended, so this is not a cut-off
         self.assertEqual(classify.classify(s), ("clean", "human_after_final"))
 
     def test_head_without_conversation_falls_back_to_final_entry(self) -> None:
@@ -667,16 +668,20 @@ class PendingToolTests(unittest.TestCase):
     def test_same_entry_after_the_text(self) -> None:
         s = self.both([_a(_txt("Two decisions first."), _tool("AskUserQuestion", "q1"))])
         self.assertEqual(s.pending_tool, "AskUserQuestion")
+        # Words after the box in the same reply: it still has no answer (0.3.0; until then it was dropped).
         s = self.both([_a(_tool("AskUserQuestion", "q1"), _txt("Never mind, picking Postgres."))])
-        self.assertIsNone(s.pending_tool)  # text written after the tool use: the conversation moved on
+        self.assertEqual(s.pending_tool, "AskUserQuestion")
+        s = self.both([_a(_tool("AskUserQuestion", "q1")), _a(_txt("Never mind, picking Postgres."))])
+        self.assertIsNone(s.pending_tool)  # a later reply: the conversation moved on
 
     def test_answered_or_rejected(self) -> None:
         base = [_a(_txt("Two decisions first.")), _a(_tool("AskUserQuestion", "q1"))]
         s = self.both(base + [_result("q1", "User has answered your questions")])
         self.assertIsNone(s.pending_tool)
-        self.assertEqual(classify.classify(s), ("clean", "tool_use_after_final"))
+        self.assertEqual(classify.classify(s), ("cut_off", "result_no_reply"))  # answered, then killed
         s = self.both(base + [_result("q1", "The user doesn't want to proceed", is_error=True)])
         self.assertIsNone(s.pending_tool)
+        self.assertEqual(classify.classify(s), ("clean", "tool_use_after_final"))  # the user said no
 
     def test_result_for_another_id_does_not_answer(self) -> None:
         s = self.both([_a(_txt("Checking.")), _a(_tool("AskUserQuestion", "q1")), _result("other")])
@@ -716,7 +721,141 @@ class PendingToolTests(unittest.TestCase):
     def test_no_final_text(self) -> None:
         s = self.both([_u("Plan it."), _a(_tool("ExitPlanMode", "p1"))])
         self.assertEqual(s.pending_tool, "ExitPlanMode")
-        self.assertEqual(classify.classify(s), ("empty", "no_final_text"))  # rule 1 first
+        self.assertEqual(classify.classify(s), ("open_question", "plan_approval"))  # v4: no text needed
+
+    def test_cut_off(self) -> None:
+        """Contract 16.23: how a last turn was left unfinished; both readers agree."""
+        ask, say = _u("Fix the tests."), _a(_txt("On it."))
+        run, run2 = _a(_tool("Bash", "b1")), _a(_tool("Bash", "b2"))
+        end = json.dumps({"type": "system", "subtype": "turn_duration", "timestamp": "2026-10-02T10:00:09.000Z"})
+        stop = json.dumps({"type": "system", "subtype": "stop_hook_summary"})
+        other = json.dumps({"type": "system", "subtype": "informational"})
+        interrupt = _u([_txt("[Request interrupted by user for tool use]")])
+        cases = (
+            ("killed while a command ran", [ask, say, run], "tool_no_result"),
+            ("killed before the first text", [ask, run], "tool_no_result"),
+            ("killed after a result", [ask, say, run, _result("b1")], "result_no_reply"),
+            ("one of two results missing", [ask, say, run, run2, _result("b2")], "tool_no_result"),
+            ("prompt with no reply", [ask, say, _u("And the docs?")], "no_reply"),
+            ("first prompt with no reply", [ask], "no_reply"),
+            ("only thinking came back", [ask, _a({"type": "thinking", "thinking": "hm"})], "no_reply"),
+            ("a notice is not an ending", [ask, say, run, other], "tool_no_result"),
+            ("replied", [ask, run, _result("b1"), say], None),
+            ("the turn ended without text", [ask, say, run, _result("b1"), end], None),
+            ("ended, stop hook only", [ask, say, run, _result("b1"), stop], None),
+            ("stopped with Esc", [ask, say, run, _result("b1", "x", is_error=True), interrupt], None),
+            ("stopped before a reply", [ask, interrupt], None),
+            ("a command is not a prompt", [ask, say, _u("<command-name>/exit</command-name>")], None),
+            ("compacted while idle", [ask, say, _u("Summary.", isCompactSummary=True)], None),
+        )
+        for name, lines, expected in cases:
+            with self.subTest(case=name):
+                s = self.both(lines)
+                self.assertEqual(s.cut_off, expected)
+                self.assertEqual(s.cut_ts is not None, expected is not None)
+                self.assertEqual(classify.classify(s).verdict == "cut_off", expected is not None)
+
+    def test_plan_steps(self) -> None:
+        def create(tid: str) -> str:
+            return _a({"type": "tool_use", "id": tid, "name": "TaskCreate", "input": {"subject": "s", "description": "d"}})
+
+        def created(tid: str, number: str) -> str:
+            return _u([{"type": "tool_result", "tool_use_id": tid, "content": "ok"}],
+                      toolUseResult={"task": {"id": number, "subject": "s"}})
+
+        def update(number: str, status: str, **result: Any) -> str:
+            tid = "u" + number + status
+            return _a({"type": "tool_use", "id": tid, "name": "TaskUpdate",
+                       "input": {"taskId": number, "status": status}}) + "\n" + \
+                _u([dict({"type": "tool_result", "tool_use_id": tid, "content": "ok"}, **result)])
+
+        def todos(*states: str) -> str:
+            return _a({"type": "tool_use", "id": "t", "name": "TodoWrite",
+                       "input": {"todos": [{"content": "c", "status": s} for s in states]}})
+
+        three = [create("a"), created("a", "1"), create("b"), created("b", "2"), create("c"), created("c", "3")]
+        cases = (
+            ("none", [_u("Hi."), _a(_txt("Hello."))], None),
+            ("tasks", three + [update("1", "completed"), update("2", "in_progress")], (2, 3)),
+            ("all done", three + [update(n, "completed") for n in "123"], (0, 3)),
+            ("a deleted step is gone", three + [update("3", "deleted")], (2, 2)),
+            ("an unknown step is not invented", [update("9", "in_progress")], None),
+            ("todos: the last list counts", [todos("pending", "pending"), todos("completed", "in_progress")], (1, 2)),
+            ("a change that failed changes nothing", three + [update("1", "completed", is_error=True)], (3, 3)),
+            ("the list used last counts", three + [update(n, "completed") for n in "123"] + [todos("pending")], (1, 1)),
+            ("an emptied list does not bring back an older one",
+             [todos("pending"), create("a"), created("a", "1"), update("1", "deleted")], None),
+            ("a list that was refused", [todos("completed"), todos("pending").replace('"id": "t"', '"id": "t2"'), _u([
+                {"type": "tool_result", "tool_use_id": "t2", "is_error": True, "content": "bad"}])], (0, 1)),
+            ("a status that is not text", [_a({"type": "tool_use", "id": "t", "name": "TodoWrite",
+                                              "input": {"todos": [{"status": []}, {"status": "completed"}]}})], (1, 2)),
+            ("a subagent's list is not the session's",
+             [json.dumps(dict(json.loads(todos("pending")), isSidechain=True))], None),
+        )
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "s.jsonl"
+            for name, lines, expected in cases:
+                with self.subTest(case=name):
+                    p.write_text("".join(x + "\n" for x in lines) + "{broken \"TaskCreate\"\n", encoding="utf-8")
+                    self.assertEqual(transcript.plan_steps(p), expected)
+
+    def test_how_the_turn_was_left(self) -> None:
+        def use(name: str, tid: str, **kw: Any) -> str:
+            return _a({"type": "tool_use", "id": tid, "name": name, "input": {}}, **kw)
+
+        def result(tid: str, **kw: Any) -> str:
+            return _u([{"type": "tool_result", "tool_use_id": tid, "content": "ok"}], **kw)
+
+        stop = _u([{"type": "text", "text": "[Request interrupted by user for tool use]"}])
+        said = _a(_txt("Working on it."))
+        ended = json.dumps({"type": "system", "subtype": "turn_duration", "isSidechain": False})
+        limit = _a(_txt("You've hit your session limit"), isApiErrorMessage=True, error="rate_limit")
+        cases = (
+            ("a question the user escaped", [said, use("AskUserQuestion", "q"), stop], "clean"),
+            ("a result written after the user stopped", [said, use("Bash", "a"), stop, result("a")], "clean"),
+            ("a result written after the turn ended", [said, ended, result("a", isMeta=True)], "clean"),
+            ("a plan sent beside another call", [said, use("ExitPlanMode", "p"), use("Read", "r"), result("r")], "plan_approval"),
+            ("a plan and a question together", [said, _a(*[{"type": "tool_use", "id": n, "name": n, "input": {}}
+                                                          for n in ("ExitPlanMode", "AskUserQuestion")])], "plan_approval"),
+            ("a plan with words after it in one reply",
+             [said, _a(message={"id": "m", "stop_reason": "tool_use", "content": [
+                 {"type": "tool_use", "id": "p", "name": "ExitPlanMode", "input": {}}, _txt("Plan ready.")]})], "plan_approval"),
+            ("the same, one entry a block",
+             [said, _a(message={"id": "m", "content": [{"type": "tool_use", "id": "p", "name": "ExitPlanMode", "input": {}}]}),
+              _a(message={"id": "m", "content": [_txt("Plan ready.")]})], "plan_approval"),
+            ("a plan the user escaped, told in its result", [said, use("ExitPlanMode", "p"), _u([
+                {"type": "tool_result", "tool_use_id": "p", "is_error": True,
+                 "content": "[Request interrupted by user for tool use]"}])], "clean"),
+            ("a plan after an old limit", [limit, _u("Go on."), use("ExitPlanMode", "p")], "plan_approval"),
+            ("an old limit with nothing after it", [limit], "limit_meta"),
+            ("a reply that stopped to use a tool", [_a(message={"content": [_txt("Next, the build.")], "stop_reason": "tool_use"})], "result_no_reply"),
+            ("thinking and then nothing", [said, _a({"type": "thinking", "thinking": "x"})], "result_no_reply"),
+            ("odd subtype", [json.dumps({"type": "system", "subtype": []}), said], "clean"),
+        )
+        for name, lines, expected in cases:
+            with self.subTest(case=name):
+                s = parse_lines([(x + "\n").encode("utf-8") for x in [_u("Hi.")] + lines], "x")
+                ending = classify.classify(s, classify.DEFAULT_IGNORE_TAIL_PATTERNS)
+                self.assertIn(expected, (ending[0], ending[1]))
+
+    def test_the_quote_is_the_pending_plan(self) -> None:
+        plan = {"type": "tool_use", "id": "p", "name": "ExitPlanMode", "input": {"plan": "# New plan\nmore"}}
+        read = {"type": "tool_use", "id": "r", "name": "Read", "input": {}}
+        s = self.both([_u("Hi."), _a(_txt("Red or blue?")), _u("Blue."), _a(plan, read), _result("r", "ok")])
+        self.assertEqual((s.pending_tool, s.pending_question), ("ExitPlanMode", "New plan"))
+
+    def test_a_stop_and_an_app_are_remembered_for_the_turn(self) -> None:
+        refused = _u([{"type": "tool_result", "tool_use_id": "r", "is_error": True,
+                       "content": "The user doesn't want to proceed with this tool use."}])
+        read = _a({"type": "tool_use", "id": "r", "name": "Read", "input": {}})
+        lines = [_u("Hi.", entrypoint="cli"), _a(_txt("Done.")), _u("Go on.", entrypoint="claude-desktop"), read,
+                 refused, _a(_txt("Which one?"))]
+
+        def parse(entries: List[str]) -> Any:
+            return parse_lines([(x + "\n").encode("utf-8") for x in entries], "x")
+        s = parse(lines)
+        self.assertEqual((s.interrupted, s.last_entrypoint), (True, "claude-desktop"))
+        self.assertFalse(parse(lines + [_u("B.")]).interrupted)
 
     def test_pending_tool_survives_a_big_nonhuman_tail(self) -> None:
         b = Builder()

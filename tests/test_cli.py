@@ -166,7 +166,7 @@ class BasicsTests(CliCase):
         self.assertEqual(self.ok("--version"), "ghosted %s\n" % core.__version__)
         text = self.ok("--help")
         listed = [line.split()[0] for line in text.splitlines() if line.startswith("    ") and line[4] != " "]
-        self.assertEqual(listed, ["report", "receipt", "add", "done", "snooze", "dismiss", "mixed", "list",
+        self.assertEqual(listed, ["report", "receipt", "followup", "add", "done", "snooze", "dismiss", "mixed", "list",
                                   "doctor", "init", "install", "uninstall", "version"])
         # The push plumbing is not listed, and still runs (its own --help).
         for name in ("sweep", "run", "sync", "resync", "test-push", "pair"):
@@ -380,7 +380,7 @@ class ListTests(CliCase):
                                  "Also open (owner claude) (1)", "Snoozed (1)"])
         self.assertLess(text.index("Local overdue"), text.index("Local soon"))  # earliest due first
         self.assertIn("due Thu Oct 1, overdue", text)
-        self.assertIn("cd ~/workspace/boathouse && claude --resume " + SESSION, text)
+        self.assertIn("  claude --resume " + SESSION, text)   # its made-up folder does not exist: no cd
         self.assertIn("until Tue Oct 6, 9:00 AM", text)
         self.assertNotIn("Local done", text)
         text = self.ok("list", "--all")
@@ -632,7 +632,8 @@ class InstallCliTests(CliCase):
         self.assertFalse(os.path.lexists(str(main_skill)))
         self.assertFalse(plist.exists())
         self.assertEqual(self.settings_path().read_bytes(), original)
-        self.assertEqual(self.calls()[-1], "launchctl bootout gui/%d/com.ghosted.run" % uid)
+        self.assertEqual([c for c in self.calls() if "bootout" in c][-2:],
+                         ["launchctl bootout gui/%d/com.ghosted.%s" % (uid, job) for job in ("run", "followup")])
 
     def test_install_needs_a_component(self) -> None:
         proc = self.ghosted("install")

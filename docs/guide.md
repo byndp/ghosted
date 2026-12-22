@@ -107,6 +107,29 @@ The hourly job fires at :02 every hour and works 07:00-23:59 in the configured `
 job's interpreter) cannot read, and, on the machine that holds the real-session fixtures
 (`~/.ghosted/fixtures/`), until they are labelled (`--force` installs anyway).
 
+## The follow-up
+
+`ghosted followup --send` resumes each chosen session once with a fixed message: finish what doesn't
+need the user, don't assume the answer to an open question, then say what was done, what couldn't be
+checked and what waits on you. What it may do is set by flags, not by the message:
+
+- It can read and edit files inside the session's folder. It has no command line, web access or MCP
+  servers. Hooks are off and your own allow rules don't apply.
+- It can't edit files that take effect on their own: `.git`, `.claude`, `.github`, `.vscode`, `.env`, `.envrc`
+  and similar. It can't edit files git ignores, or submodules, either.
+- It runs only when the repo has nothing uncommitted, untracked files included, so git can take back any
+  edit to a file that was there. Commit or stash first. A second session in the same repo waits until
+  you've dealt with the first one's changes.
+- It stops after 40 turns, about $2 or 20 minutes.
+
+So it can't run your tests, and an edit can still be wrong: read the diff before you commit. Leave it off
+for folders that publish as soon as a file changes (a live web server, a sync app): Ghosted can't see
+that. `ghosted followup` without `--send`
+says why each session is left out. Resume a followed-up session as usual to see what it did.
+
+The daily job needs a clone of the repo and macOS. Elsewhere, put `ghosted followup --send` in cron. Its
+log (`~/.ghosted/logs/followup.log`) holds project names, short ids and outcomes.
+
 ## Commands
 
 | command | what it does |
@@ -114,6 +137,8 @@ job's interpreter) cannot read, and, on the machine that holds the real-session 
 | `ghosted add "<local>" --public "<neutral>" [--due 10-11]` | register a promise (with `--due`) or a decision |
 | `ghosted report [today\|Nd\|all]` / `/ghosted` | what is waiting on you, with resume lines |
 | `ghosted receipt [today\|Nd\|all]` / `/ghosted receipt` | your numbers only (no names, no quotes), safe to post |
+| `ghosted followup [N...] [--send] [--max N] [--window W]` | ask unfinished sessions to finish what doesn't need you; a dry run without `--send` |
+| `ghosted followup --daily HH:MM\|off` | macOS: do that every day (off removes the job); never turned on by `ghosted install` |
 | `ghosted done ID` · `ghosted snooze ID 1d\|3d\|mon` · `ghosted dismiss ID [--reason not_real\|handled_elsewhere]` | close or park an item (`12` = `GS-0012`, the number `ghosted report` shows) |
 | `ghosted mixed N [--session ID --files [-0]]` | which session changed which uncommitted files in a repo (the only command that prints file names) |
 | `ghosted list [--all] [--json]` | open items, grouped like the phone |
@@ -129,11 +154,16 @@ job's interpreter) cannot read, and, on the machine that holds the real-session 
   quotes the last question of a waiting session (common sensitive patterns masked) on screen only,
   never in Ghosted's files. Run through `/ghosted`, the report is command output in your Claude
   Code conversation, so it goes wherever that conversation goes.
-- Only neutral public titles leave your computer. `--public` is required and the sanitizer refuses
+- `ghosted followup --send` resumes sessions through your own Claude Code, so they go to Claude like
+  any session. Ghosted keeps the session's id, the time and how the run ended, never what it said.
+- With ntfy, Pushover or the Claude app, only neutral public titles leave your computer through Ghosted
+  itself (the self-hosted phone server gets more: see below). `--public` is required and the sanitizer refuses
   (never edits) titles with emails, amounts, keys, phone numbers or street addresses. The full
   local title stays in `~/.ghosted/items.json`.
 - Interrupted sessions get a fixed title (`proj: session 10-01 ended on usage limit`) and
   machine-fact evidence (`91 uncommitted, 2 unpushed`), never text from the session.
 - The hook (`ghosted hook`) records only a verdict per turn end, never message text; it is async,
   prints nothing and always exits 0.
+- With the self-hosted phone server (`--adapter remote`), items for interrupted sessions also carry the
+  session id, project name, that evidence and the resume command, which holds the folder's path.
 - Secrets live in `~/.ghosted/.env` (chmod 600); `ghosted doctor` shows them as set or missing.

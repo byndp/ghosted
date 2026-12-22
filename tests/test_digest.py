@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -98,6 +99,7 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(digest.sync_text({"ok": False}), "sync failed")
         self.assertIn("· synced", digest.render([], NOW, TZ, sync={"ok": True}))
 
+    @mock.patch("core.detector.usable_resume", new=lambda command: command)
     def test_items(self) -> None:
         rows = [
             item(1, due_at="2026-10-01", local_title="pay the overdue invoice\nfor the domain"),
@@ -196,6 +198,13 @@ class LiveWaitingTests(unittest.TestCase):
                                   "at": timeutil.to_iso(NOW - timedelta(minutes=5)), "until": None})
         self.assertEqual(out[2]["project"], "orchard")
         self.assertEqual(out[2]["until"], "2026-10-07T10:30:00Z")
+
+    def test_an_answered_question_does_not_come_back(self) -> None:
+        sid = "1" * 8 + "-0000-4000-8000-000000000001"      # read after its question, busy again since
+        state = {"sessions": {sid: {"processed_at": timeutil.to_iso(NOW - timedelta(minutes=60))}},
+                 "deferred": [sid], "deferred_info": {sid: {"why": "active"}}}
+        self.assertEqual(digest.live_waiting([self.stop(sid, 120)], state, NOW, self.cfg), [])
+        self.assertEqual(len(digest.live_waiting([self.stop(sid, 5)], state, NOW, self.cfg)), 1)
 
     def test_latest_stop_wins_by_time_then_order(self) -> None:
         sid = "1" * 8 + "-0000-4000-8000-000000000001"

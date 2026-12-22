@@ -2,10 +2,10 @@
 
 ``classify(summary, ignore_tail_patterns=()) -> Ending(verdict, reason)``
 
-Rule order: empty, usage limit, other API error, pending question tool (rule 4), turn continued
-(4b), the question test on the final text (5).
+Rule order: usage limit, other API error, pending question tool (rule 4), cut off mid-task (4a),
+empty, turn continued (4b), the question test on the final text (5).
 
-Verdicts: ``usage_limit`` and ``open_question`` are alerts; ``clean``, ``api_error`` (recorded,
+Verdicts: ``usage_limit``, ``open_question`` and ``cut_off`` are alerts;``clean``, ``api_error`` (recorded,
 never alerted) and ``empty`` are not. ``automated`` is the detector's verdict and never comes
 from here. No LLM, no I/O, no printing: the classifier sees one SessionSummary and nothing else.
 
@@ -30,8 +30,10 @@ CLEAN = "clean"
 API_ERROR = "api_error"
 EMPTY = "empty"
 AUTOMATED = "automated"  # set by the detector (entrypoint / first-prompt skip), never by classify()
-FLAGGED_VERDICTS = frozenset((USAGE_LIMIT, OPEN_QUESTION))
-VERDICTS = (USAGE_LIMIT, OPEN_QUESTION, CLEAN, API_ERROR, EMPTY, AUTOMATED)
+CUT_OFF = "cut_off"      # the last turn never finished (v4, contract 16.23); reason = SessionSummary.cut_off
+FLAGGED_VERDICTS = frozenset((USAGE_LIMIT, OPEN_QUESTION, CUT_OFF))
+VERDICTS = (USAGE_LIMIT, OPEN_QUESTION, CUT_OFF, CLEAN, API_ERROR, EMPTY, AUTOMATED)
+CUT_REASONS = frozenset(("no_reply", "tool_no_result", "result_no_reply"))
 
 # Reasons.
 LIMIT_META = "limit_meta"            # API error entry: error == rate_limit, or carries quotaLimits
@@ -54,8 +56,9 @@ GENERIC_API_ERROR = "api_error"      # api_error reason when the entry's error c
 RATE_LIMIT = "rate_limit"            # the hook's StopFailure usage-limit reason (core.hook)
 
 # v1 = everything before contract 16.1; v2 split trailing_q into trailing_q / offer_q. The detector
-# re-processes stored open_question sessions once when its state was written by another version.
-CLASSIFIER_VERSION = 3
+# re-processes stored sessions once when its state was written by another version. v3 = hand-offs
+# (16.10); v4 = cut-off sessions and the stricter limit wording (16.23).
+CLASSIFIER_VERSION = 4
 
 # Tiers (contract 16.1). *Waiting* = the user is the blocker; *soft* = a text heuristic that
 # probably needs nothing (counted, listed only with --soft).
@@ -102,10 +105,13 @@ DEFAULT_IGNORE_TAIL_PATTERNS = (
 )
 
 _LIMIT_RE = re.compile(
-    r"hit your (?:weekly|daily|session|5-hour|usage) limit"
-    r"|usage limit reached"
-    r"|limit reached .{0,3}resets"
-    r"|you['\u2019]ve reached your .{0,30}limit",
+    # The banner opens the message, and what follows the wording is its end, a separator or the reset
+    # time. "You've hit your weekly limit on the staging key, so I switched" goes on as a sentence.
+    r"(?:you(?:['\u2019]ve| have) hit your (?:weekly|daily|session|5-hour|usage) limit"
+    r"|(?:claude (?:ai |code )?)?usage limit reached"
+    r"|[\w. -]{0,30}\blimit reached(?= .{0,3}resets)"
+    r"|you['\u2019]ve reached your .{0,30}limit(?: for (?:this|your) plan)?)"
+    r"\s*(?:$|[|.\u00b7\u2219\u2022(\u2013\u2014-]|resets?\b)",
     re.IGNORECASE,
 )
 
@@ -262,7 +268,7 @@ def is_limit_text(text: Optional[str]) -> bool:
     s = text.strip()
     if not s or len(s) > LIMIT_TEXT_MAX_CHARS:
         return False
-    return _LIMIT_RE.search(masked_text(s)) is not None
+    return _LIMIT_RE.match(masked_text(s)) is not None
 
 
 def _fenced_spans(t: str) -> List[Tuple[int, int]]:
@@ -649,7 +655,7 @@ def tier(verdict: Any, reason: Any, direct_questions: str = WAITING,
     directory's repo has uncommitted or unpushed work now), else soft; any other ``open_question``
     reason -> waiting (never hide an unknown).
     """
-    if verdict == USAGE_LIMIT:
+    if verdict in (USAGE_LIMIT, CUT_OFF):
         return WAITING
     if verdict != OPEN_QUESTION:
         return None
@@ -714,13 +720,15 @@ def classify(summary: Any, ignore_tail_patterns: Union[Iterable[Any], str, None]
              handoff_patterns: Optional[Iterable[str]] = None) -> Ending:
     """Classify how a session ended (contract section 7, rules applied in order).
 
-    1. No final text -> ``empty``.
+    1. No final text -> rules 4 and 4a, else ``empty``.
     2. Usage limit -> ``usage_limit`` (``limit_meta`` from the API-error metadata, else
        ``limit_text`` from the banner wording); flagged even if a human turn follows.
     3. Any other API error -> ``api_error`` (reason = the error code).
     4. The last tool use is an unanswered AskUserQuestion / ExitPlanMode (``pending_tool``) ->
        ``open_question`` (``ask_user`` / ``plan_approval``).
-    4b. A human turn or an assistant tool_use after the final text -> ``clean``.
+    4a. The last turn never finished (``cut_off``) -> ``cut_off`` (reason = how, contract 16.23).
+    4b. A human turn or an assistant tool_use after the final text, in a turn that did finish (the
+       user interrupted it, or an end-of-turn entry follows) -> ``clean``.
     5. Question test on the tail -> ``open_question`` (unless an ignore pattern matches the tail:
        ``clean``/``ignored_tail``).
     6. A hand-off anywhere in the final message (``handoff_patterns``, None = the defaults, empty =
@@ -728,21 +736,31 @@ def classify(summary: Any, ignore_tail_patterns: Union[Iterable[Any], str, None]
        else ``clean``/``no_question``.
     """
     text = getattr(summary, "final_text", None)
-    if not isinstance(text, str) or not text.strip():
-        return Ending(EMPTY, NO_FINAL_TEXT)
+    has_text = isinstance(text, str) and bool(text.strip())
+    cut = getattr(summary, "cut_off", None)
+    cut = cut if isinstance(cut, str) and cut in CUT_REASONS else None
 
-    is_api_error = bool(getattr(summary, "final_is_api_error", False))
-    error = getattr(summary, "final_error", None)
-    if error == "rate_limit" or (is_api_error and getattr(summary, "final_has_quota", False)):
-        return Ending(USAGE_LIMIT, LIMIT_META)
-    if is_limit_text(text):
-        return Ending(USAGE_LIMIT, LIMIT_TEXT)
-    if is_api_error:
-        return Ending(API_ERROR, _api_reason(error))
+    if has_text:
+        is_api_error = bool(getattr(summary, "final_is_api_error", False))
+        error = getattr(summary, "final_error", None)
+        # Work that went on after the limit left its own ending (a plan sent for approval, a kill).
+        went_on = bool(getattr(summary, "tool_use_after_final", False))
+        if not went_on and (error == "rate_limit" or (is_api_error and getattr(summary, "final_has_quota", False))):
+            return Ending(USAGE_LIMIT, LIMIT_META)
+        # A reply a model wrote is never the banner, whatever its words (contract 16.23).
+        if not went_on and (is_api_error or getattr(summary, "final_synthetic", None) is not False) \
+                and is_limit_text(text):
+            return Ending(USAGE_LIMIT, LIMIT_TEXT)
+        if is_api_error and cut is None:
+            return Ending(API_ERROR, _api_reason(error))
 
     pending = getattr(summary, "pending_tool", None)
     if isinstance(pending, str) and pending in PENDING_TOOL_REASONS:
         return Ending(OPEN_QUESTION, PENDING_TOOL_REASONS[pending])
+    if cut is not None:
+        return Ending(CUT_OFF, cut)
+    if not has_text:
+        return Ending(EMPTY, NO_FINAL_TEXT)
 
     if getattr(summary, "human_after_final", False):
         return Ending(CLEAN, HUMAN_AFTER_FINAL)

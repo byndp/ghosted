@@ -34,6 +34,15 @@ OPEN = "open"
 WAITING_STATES = frozenset(("blocked", "waiting", "needs_input", "needs-input", "awaiting_input"))
 ACTIVE_STATES = frozenset(("busy", "working", "running", "starting"))
 IDLE = "idle"
+# A background session whose process is over without finishing. Not a signal of its own: the user
+# may have stopped it. The transcript says whether its last turn was cut off (contract 16.23).
+ENDED_STATES = frozenset(("failed", "stopped"))
+# The documented ``waitingFor`` values, as the report says them. Anything else is not shown.
+WAITING_FOR = {
+    "permission prompt": "a permission prompt", "input needed": "your input",
+    "sandbox request": "a sandbox permission", "worker request": "a worker's request",
+    "dialog open": "an open dialog",
+}
 
 KIND_INTERACTIVE = "interactive"
 KIND_BACKGROUND = "background"
@@ -57,6 +66,7 @@ class LiveState:
     kind: Optional[str]
     state: Optional[str]
     pid: Optional[int] = None
+    waiting_for: Optional[str] = None  # one of WAITING_FOR, else None
 
 
 def _norm(value: Any) -> Optional[str]:
@@ -92,7 +102,9 @@ def state_of(entry: Mapping[str, Any]) -> LiveState:
         state = _norm(entry.get("state"))
     else:
         state = _norm(entry.get("state")) or _norm(entry.get("status"))
-    return LiveState(kind=kind, state=state, pid=_pid(entry.get("pid")))
+    why = _norm(entry.get("waitingFor"))
+    return LiveState(kind=kind, state=state, pid=_pid(entry.get("pid")),
+                     waiting_for=why if why in WAITING_FOR else None)
 
 
 def classify_live(entry: Any) -> Optional[str]:
@@ -110,6 +122,16 @@ def classify_live(entry: Any) -> Optional[str]:
     return None
 
 
+def may_run(entry: Optional[LiveState]) -> bool:
+    """Whether a listed session may still have a process: it has a pid (a background session can be
+    ``done`` and alive), or a state that is not one of the ended ones."""
+    return entry is not None and (entry.pid is not None or entry.state not in ENDED_STATES | {"done", "completed"})
+
+
+def _strength(entry: LiveState) -> Any:
+    return _RANK[classify_live(entry)], may_run(entry), entry.state == "stopped"
+
+
 def parse(data: Any) -> Optional[Dict[str, LiveState]]:
     """``{sessionId: LiveState}`` from the decoded JSON, or None when it is not a list. Entries
     that are not objects or carry no usable ``sessionId`` are skipped; when a session has several
@@ -125,7 +147,7 @@ def parse(data: Any) -> Optional[Dict[str, LiveState]]:
             continue
         state = state_of(raw)
         prior = out.get(sid)
-        if prior is None or _RANK[classify_live(state)] > _RANK[classify_live(prior)]:
+        if prior is None or _strength(state) > _strength(prior):
             out[sid] = state
     return out
 

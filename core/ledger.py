@@ -105,9 +105,11 @@ SERVER_OWNED_FIELDS = ("status", "snooze_until", "dismiss_reason", "closed_at", 
 MEASURE_STATUS = "status"  # measure.jsonl: {"type": "status", "id", "status", "reason", "at"}
 
 INTERRUPTED_TITLE_RE = re.compile(  # ASCII MM-DD, as the Worker's template check requires
-    r"^(?P<project>.+): session (?P<mm>[0-9]{2})-(?P<dd>[0-9]{2}) ended on (?:usage limit|an open question)$")
+    r"^(?P<project>.+): session (?P<mm>[0-9]{2})-(?P<dd>[0-9]{2}) "
+    r"(?:ended on (?:usage limit|an open question)|cut off mid-task)$")
 MSG_TEMPLATE = ('does not follow the interrupted-title template '
-                '"{project}: session MM-DD ended on usage limit" (or "... on an open question"), '
+                '"{project}: session MM-DD ended on usage limit" (or "... on an open question", '
+                '"... cut off mid-task"), '
                 'where {project} is the item\'s project and MM-DD a real date')
 
 _ID_RE = re.compile(r"^GS-([0-9]+)$")

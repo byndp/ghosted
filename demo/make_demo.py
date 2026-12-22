@@ -64,7 +64,7 @@ class Demo:
         self.root = root
         self.home = root / "home"
         self.code = self.home / "code"
-        self.projects = root / "projects"
+        self.projects = self.home / ".claude" / "projects"
         self.le_home = root / "ghosted-home"
         self.bin = root / "bin"
 
@@ -145,6 +145,10 @@ class Demo:
             "I updated the three tests and the fixtures. Want me to run the whole suite?")], ago(days=2))
         self.session("ios-app", [text(
             "The icons are exported at all three sizes. Want me to tidy the asset names too?")], ago(days=4))
+        # Killed while a command ran, 25 days ago: Claude Code deletes it in a few days.
+        self.repo("boathouse", uncommitted=3)
+        self.session("boathouse", [text("Running the migration on the copy first."),
+                                   tool("Bash", {"command": "make migrate"})], ago(days=25, hours=3))
         n = 0
         for project, count in CLEAN.items():
             for _ in range(count):
@@ -164,7 +168,7 @@ class Demo:
         lines = [
             "Output %s" % json.dumps(str(out)),
             "Set Shell bash", "Set FontSize 17", "Set Width 1100",
-            "Set Height %d" % (1080 if variant == "full" else 590),
+            "Set Height %d" % (1300 if variant == "full" else 740),
             "Set Padding 28", "Set TypingSpeed 70ms", 'Set Theme "Catppuccin Mocha"',
         ]
         # The demo environment is set inside the shell, hidden: `Env PATH` would also hide the

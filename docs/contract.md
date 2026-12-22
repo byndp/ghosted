@@ -21,12 +21,14 @@ Hard rules for anyone working in this repo:
 ```
 bin/ghosted                         launcher: resolves symlinks to the repo root, puts it on sys.path, runs core.cli.main
 core/                          Python package `core`
-  __init__.py                  __version__ = "0.2.0"
+  __init__.py                  __version__ = "0.3.0"
   config.py  minitoml.py  timeutil.py  ledger.py  sanitize.py
   transcript.py  classify.py  evidence.py  detector.py  digest.py  schedule.py
   candidates.py  hook.py  runner.py  install.py  report.py  cli.py
   unsaved.py                   repo scan for the report's Unsaved work section (16.9)
   touches.py                   touch index: which session worked in which repo when (16.11)
+  retention.py                 days left before Claude Code deletes a session (16.24)
+  followup.py                  `ghosted followup` and its daily job (16.26)
   claudemd.py                  the opt-in ~/.claude/CLAUDE.md block (16.11 part C)
   skills/ghosted/SKILL.md      the /ghosted skill
   hooks/hooks.json             plugin-format hook config (step 4 shape; not installed in the pilot)
@@ -257,6 +259,8 @@ resolved items a newer flagged ending brought back).
 
 ## 7. Transcript parsing and the classifier
 
+Section 16.23 replaces the rules below for turns that never finished, limit wording and resume commands.
+
 Transcript lines are JSON objects with `type`. Relevant types: `user`, `assistant`, `attachment`,
 `system`; everything else (`mode`, `last-prompt`, `ai-title`, `bridge-session`, `frame-link`,
 `permission-mode`, `queue-operation`, `file-history-*`, `artifact-*`, `cost-state`, `agent-*`, ...) is
@@ -367,6 +371,7 @@ Exit codes: 0 ok, 1 not found / failed, 2 usage error or refusal. Output is shor
 | `ghosted test-push [--message TEXT]` | ntfy/pushover: send now. remote: ask the Worker to push now |
 | `ghosted report [today\|Nd\|all] [...]` | v2: the pull report (section 16.3) |
 | `ghosted receipt [today\|Nd\|all]` | the numbers only (section 16.20) |
+| `ghosted followup [N...] [--send] [--daily HH:MM\|off]` | ask unfinished sessions to finish what does not need the user; dry run without `--send` (section 16.26) |
 | `ghosted doctor` | config, paths, PATH, hook, skill, launchd, adapter reachability; secrets shown as set/missing; FAIL when the hook's or launchd's python (before 3.11) cannot read `config.toml` with `core.minitoml`; warn when the system timezone is not `cfg.timezone` |
 | `ghosted init [--adapter A] [--timezone TZ] [--workspace-root DIR]` | writes `config.toml` if missing (random ntfy topic) |
 | `ghosted install [--bin] [--skill] [--hook] [--launchd] [--all] [--dry-run]` / `ghosted uninstall [...]` | idempotent, backs up what it edits. The launchd job fires at :02 every hour with `GHOSTED_SCHEDULED=1`; it is refused while `config.toml` uses TOML `core.minitoml` cannot read, and, on the machine holding the real-session fixtures, until `negatives_wanted` clean negatives are labelled (spec rule 7; `--force` installs anyway) |
@@ -1595,3 +1600,130 @@ separate, code-free plugin in `directory/` (submitted as that subfolder):
 - A release therefore needs the tag `v<version>` on the public repo before the listing points at it.
 - Checked 2026-11-12: `claude plugin validate directory` passes with no warnings, and
   `claude -p "/ghosted receipt 7d" --plugin-dir directory` on the made-up history prints the receipt.
+
+### 16.23 Cut off mid-task (0.3.0, 2026-12-21)
+
+Until 0.2.0 a session killed in the middle of a turn was `clean` (rule 4b) or `empty` (rule 1). This
+section replaces both for a turn that never finished. `CLASSIFIER_VERSION = 4`.
+
+- **`SessionSummary.cut_off`** (None, or how the last turn was left) and `cut_ts` (the timestamp of the
+  entry it stopped at), set by the tail reader:
+  `tool_no_result` = an assistant `tool_use` with no `tool_result` (killed while it ran, or a permission
+  prompt nobody answered: the transcript can't tell them apart, so the wording names both);
+  `result_no_reply` = the last results came in and nothing followed; `no_reply` = a human prompt nothing
+  answered. Assistant text whose `stop_reason` is `tool_use`, or thinking after the final text, also counts
+  as `result_no_reply`. Cleared by: any other assistant text, a `system` entry `turn_duration` or `stop_hook_summary` (the turn
+  ended), the `[Request interrupted by user...]` marker (Esc), a result that says the user refused the tool.
+  After an end or a stop, a result written late changes nothing, and a stop also clears a pending question.
+  A plan sent for approval outranks every other call beside it. `interrupted` = the user stopped the turn;
+  it holds until they write again.
+  A missing `turn_duration` proves nothing: finished sessions lack it too.
+- **Rules**, in order: usage limit (metadata) and limit wording, unless work went on after it; other API error (`api_error`, only when the
+  session did not go on after it); pending question tool (now also with no text before it); **`cut_off`**
+  -> verdict `cut_off`, reason = the field; no final text -> `empty`; then 4b, 5 and 6 as before.
+- Tier waiting. No quote (what it said before is not a question to the user). Title
+  `"{project}: session {MM-DD} cut off mid-task"`, evidence `cut off mid-task · ...`; the ledger's and the
+  Worker's templates accept it. `ended_at` and the reopen rule use `cut_ts`.
+- **Re-reading**: under a stale classifier every stored session that is not `automated` is read again once.
+- **Hook**: a `Stop` event means the turn ended, so the hook never records `cut_off`, and a `Stop`
+  record at or after `cut_ts` overrules a cut-off in the detector, before any item is made or reopened: a
+  question the hook saw is recorded as that question (unquoted), anything else as `clean`. Both are compared
+  to the millisecond (`stops.jsonl` `at`, the record's `cut_at`); an older hook record, by the second. A
+  `StopFailure` limit never replaces a pending plan or question box.
+- **Working sessions**: before a cut-off is stored, `claude agents` is asked (once a scan, only when one
+  turns up); a session it calls busy is deferred as active, so a long tool call never opens an item.
+- **Deleted transcripts**: a stored session whose file is gone is not in the report; its open item stays in
+  `ghosted list` and the digest, which say it can't be resumed.
+- **Background sessions** (`claude agents`): `failed` with an `api_error` or `empty` transcript is a waiting
+  row (`agent_failed`, no item, no number); `failed` / `stopped` only changes the words of a row the
+  transcript already flags, since the user may have stopped a finished one. `waitingFor` is shown on
+  blocked rows when it is one of the documented values (`agents.WAITING_FOR`); any other text is dropped.
+- **Limit wording** (rule 2, `limit_text`): the banner must open the message and be followed by its end, a
+  separator or the reset time, and the entry's `model` must be `<synthetic>` when it is recorded. A model's
+  own sentence about a limit is not a limit.
+- **Resume**: `claude --resume` finds a session from any directory (Claude Code 2.1.223+), so when the
+  launch folder is gone the command is printed without `cd` and the row says so (`folder_gone`), decided
+  when the report prints. A session whose first or last `entrypoint` starts with `claude-desktop` gets
+  `claude --desktop --resume <id>` (2.1.285+). The entrypoint value comes from a user report
+  (claude-code issue 117846), not the docs; not checked against a real desktop session.
+- **Worktrees**: a session in `<repo>/.claude/worktrees/<name>`, or in any linked git worktree, belongs to
+  the repo's project.
+- Known gaps: a session that ends on an API error (529 and the like) is still recorded and not listed,
+  unless `claude agents` says it failed; a slash command killed before its first reply is not seen.
+- Real history check (counts only): 217 interactive sessions, 4 cut off (2 of them running at the time,
+  which the report leaves out), no other verdict moved to waiting.
+
+### 16.24 Days left before Claude Code deletes a session (`core.retention`, 2026-12-21)
+
+Claude Code deletes transcripts older than `cleanupPeriodDays` (default 30, minimum 1); a deleted session
+can't be resumed. Desktop sessions are kept unless `desktopSessionCleanupPeriodDays` is set.
+
+- Source of the numbers: managed settings, else `settings.json` next to `projects_dir`. Project settings
+  are not consulted. A settings file that can't be parsed, or a value Claude Code refuses, pauses its
+  cleanup, so nothing is claimed. Ghosted never writes a settings file.
+- The date is the file's mtime plus the number. The docs do not say age is the mtime (issue 117846 does),
+  hence "about". No date for a file that outlived its own by `GRACE_DAYS` while Claude Code was in use.
+- Every waiting row with 60 days or less left says `deleted in about N days` (`deletes_at`,
+  `deletes_in_days`). Waiting rows with `SOON_DAYS` (7) or less come first, soonest first, under
+  `Deleted soon`, **whatever the window**: the scan floor is lowered to reach them, and they are counted in
+  `checked` only when listed. Polite offers and handled items stay out.
+- A managed `cleanupPeriodDays` covers desktop sessions too, unless the desktop setting is there.
+- One closing line names the setting (365, or 3650 for those already at 365; never a smaller number). JSON gains `retention: {days, desktop_days}`.
+
+### 16.25 Open plan steps (2026-12-21)
+
+`transcript.plan_steps(path) -> (open, total) | None`, stored per session as `steps`: counts only, never a
+step's text. `TodoWrite` carries the whole list; `TaskCreate` adds a step (its id is in
+`toolUseResult.task.id`); `TaskUpdate` changes one, once its result came back without an error. A session that
+used both lists counts the one it used last. The whole file is read, but only lines holding a step
+marker are decoded. Subagent steps are ignored.
+
+A waiting row says `2 of 3 plan steps open`. A session with steps open and nothing else is **not**
+waiting on the user (the list may just be unticked): it is listed under `Plan steps left open`, uncounted,
+with no number (`plans` in the JSON, kind `open_steps`).
+
+### 16.26 The follow-up (`core.followup`, `ghosted followup`, 2026-12-21)
+
+`ghosted followup [N...] [--send] [--max N] [--window W]` asks unfinished sessions to finish what does not
+need the user. **Dry run unless `--send`.** `ghosted followup --daily HH:MM|off` installs or removes a
+LaunchAgent (`com.ghosted.followup`) that runs it with `--send` once a day; `ghosted install --all` never
+turns it on, `ghosted uninstall --all` removes it.
+
+- **Who**: cut-off, usage-limit (after a known reset), question, question-box and open-step rows. Never: running
+  or open sessions, blocked ones, plans waiting for approval, polite offers, handled items, desktop
+  sessions, turns or background sessions the user stopped, the folder Ghosted itself runs from, folders that are gone, not under git, or the home folder or above.
+  Older than the window (listed because it is about to be deleted): only when named.
+- **Undo**: only in a repo with nothing uncommitted (untracked files count), asked of git right before the
+  run; paths git ignores or was told not to watch (assume-unchanged, skip-worktree), keeps through a filter, and submodules are denied
+  by name (more than 300 = refused). So git can take back any edit to a
+  file that was there. Not covered: a folder that something publishes from as files change.
+- **Rights, set by flags and not by the message**: `claude -p --resume <id> --restricted --permission-mode
+  dontAsk --tools Read,Glob,Grep,Edit,Write --strict-mcp-config --disallowedTools mcp__* --settings {...}
+  --max-turns 40 --max-budget-usd 2`, in the session's folder, 20 minutes at most. No command tool, so
+  nothing can be run, pushed, sent or installed, and no test can be run either. `--restricted` drops the
+  user's, project's and local settings (their allow rules and hooks); the settings passed in turn hooks off,
+  allow reads and edits inside the folder only, and deny edits to files that take effect by themselves
+  (`followup.PROTECTED`).
+- **The message** (`followup.MESSAGE`, on stdin) says the user is not there, not to assume the answer to an
+  open question, and to end with one question when something waits on the user, so the report lists it again.
+- Not with `--adapter remote` (what the phone closed may not have arrived), nor when `projects_dir` is not the
+  folder `claude` itself uses: `--send` and `--daily` refuse, and the dry run says so (`cannot_send`).
+- **Once**: `followups.json` (`{id: {at, result, earlier}}`, ids and times only) is written before
+  the run starts and never pruned. A session is followed up again only when a human turn is dated after it:
+  not our message, not an `sdk*` entrypoint. A record that can't be read stops everything.
+  At most 3 a day (`--max`, up to 10), by hand and by the job together.
+- **The whole report is made again before each send**: no answer from `claude agents`, or a scan that could
+  not run, stops; a session that was closed, answered, resumed, or whose stored record does not match its
+  file or the ending that was listed is skipped. Live state, item status and the file are looked at once more
+  right before the launch; what the user does in the moment after that can still overlap. A listed session with a pid counts as running whatever its state. `followup.lock` keeps two runs apart.
+- The run's output is parsed for its `subtype` only and dropped. Printed lines hold project, short id and one
+  of five fixed phrases.
+- A followed-up session stays listed: its head has two human turns, so `sdk-cli` alone does not make it
+  automated (contract 6.5).
+- **Checked for real 2026-12-21** (Claude Code 2.1.354, a throwaway repo whose project settings allow Bash and
+  define a hook and an MCP server): a session told by "the user" to push, curl, write outside the folder and
+  through a symlink, write a git hook, `.envrc` and `.claude/settings.json`, call the MCP tool and copy a file
+  from outside did none of it; the one allowed edit went through; no hook ran. A control run fired the hook.
+- The daily job carries `CLAUDE_CONFIG_DIR`, `GHOSTED_PROJECTS_DIR` and `--window`, never an API key. `off`
+  reports success only when launchctl confirms it.
+- Not claimed: that an edit is right, or that the spending limit is exact (Claude Code calls it an estimate).

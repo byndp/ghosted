@@ -359,7 +359,7 @@ if __name__ == "__main__":
 
 
 class PluginManifestVersionTests(__import__("unittest").TestCase):
-    """The plugin users install and the CLI report one version (0.2.0 = v2 pull)."""
+    """The plugin users install and the CLI report one version."""
 
     def test_plugin_json_matches_core_version(self) -> None:
         import json

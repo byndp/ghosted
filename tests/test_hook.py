@@ -161,7 +161,7 @@ class HookUnitTests(unittest.TestCase):
         rec = hook.make_record(json.loads(payload(last_assistant_message="Want me to commit these?")),
                                self.cfg, NOW)
         self.assertEqual(set(rec), RECORD_KEYS)
-        self.assertEqual(rec, {"at": NOW, "session_id": SESSION, "event": "Stop",
+        self.assertEqual(rec, {"at": NOW[:-1] + ".000Z", "session_id": SESSION, "event": "Stop",
                                "verdict": "open_question", "reason": "save_offer", "cwd_project": "shop"})
 
     def test_stop_clean_record(self) -> None:

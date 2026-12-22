@@ -1,7 +1,7 @@
 {
   "name": "ghosted",
-  "version": "0.2.0",
-  "description": "Lists the Claude Code sessions still waiting on you (an unanswered question, a usage limit, a plan to approve), and the command to pick each one back up. Type /ghosted. It sends nothing to any server.",
+  "version": "0.3.0",
+  "description": "Lists the Claude Code sessions still waiting on you (an unanswered question, work cut off mid-task, a usage limit, a plan to approve), how long until Claude Code deletes each one, and the command to pick it back up. Type /ghosted. It sends nothing to any server.",
   "author": {
     "name": "Studio 2133",
     "url": "https://github.com/byndp"

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
 
-from core import agents, classify, cli, pull, timeutil
+from core import agents, classify, cli, pull, retention, timeutil
 from core.config import Config
 from core.ledger import Ledger
 
@@ -65,9 +65,12 @@ class Synth:
         return str(uuid_mod.UUID(int=(0xABCD << 112) | self.n))
 
     def write(self, project: str, entries: List[Dict[str, Any]], ended: datetime,
-              uuid: Optional[str] = None, cwd: Optional[Path] = None, mtime: Optional[datetime] = None) -> str:
+              uuid: Optional[str] = None, cwd: Optional[Path] = None, mtime: Optional[datetime] = None,
+              gone: bool = False) -> str:
         sid = uuid or self.next_uuid()
         launch = str(cwd or (self.workspace / project))
+        if not gone:   # a launch folder that no longer exists is its own case (contract 16.23)
+            Path(launch).mkdir(parents=True, exist_ok=True)
         folder = self.projects / ("-" + launch.strip("/").replace("/", "-").replace(".", "-"))
         folder.mkdir(parents=True, exist_ok=True)
         lines = []
@@ -140,9 +143,16 @@ class PullCase(unittest.TestCase):
         self.projects.mkdir()
         self.ws.mkdir()
         self.s = Synth(self.projects, self.ws)
+        patch = mock.patch.object(retention, "MANAGED_PATHS", (str(self.root / "managed.json"),))
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def settings(self, name: str = "settings.json", **values: Any) -> None:
+        """The invented user's Claude Code settings (next to the projects folder)."""
+        (self.root / name).write_text(json.dumps(values), encoding="utf-8")
 
     def cfg(self, **kw: Any) -> Config:
         # The fake projects live in a temp folder, so the temp-folder skip (contract 16.13) is off.
@@ -233,6 +243,10 @@ class WindowTests(unittest.TestCase):
 # ---- the whole history (contract 16.15) -------------------------------------------------------------
 
 class AllWindowTests(PullCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.settings(cleanupPeriodDays=3650)   # sessions this old exist only when they are kept
+
     def test_all_starts_at_the_oldest_session(self) -> None:
         old = self.s.question("shop", self.ago(days=200))
         new = self.s.question("api", self.ago(days=2))
@@ -608,8 +622,8 @@ class RowTests(PullCase):
         self.assertEqual(today.splitlines()[2:5], [
             "✓ You didn't ghost anything today.",
             "1 session in 1 project checked",
-            "Looked for: unanswered questions, usage-limit cut-offs, plans waiting for approval, "
-            "blocked background sessions."])
+            "Looked for: unanswered questions, sessions cut off mid-task, usage limits, plans waiting for "
+            "approval, blocked background sessions."])
         week = self.text("7d")
         self.assertIn("✓ You didn't ghost anything in the last 7 days.", week)
         self.assertIn("2 sessions in 1 project checked", week.splitlines())
@@ -889,6 +903,274 @@ class LiveTests(PullCase):
         self.assertEqual(report.counts["active"], 0)
 
 
+# ---- cut off mid-task (contract 16.23) ---------------------------------------------------------------
+
+class CutOffTests(PullCase):
+    def killed(self, project: str, ended: datetime, **kw: Any) -> str:
+        return self.s.write(project, [Synth.text("Running the build."), Synth.tool("Bash", {"command": "make"})],
+                            ended, **kw)
+
+    def test_a_killed_session_waits_on_you(self) -> None:
+        sid = self.killed("shop", self.ago(days=1))
+        report = self.gather()
+        (row,) = report.rows
+        self.assertEqual((row["session_uuid"], row["kind"], row["tier"], row["reason"]),
+                         (sid, "cut_off", "waiting", "tool_no_result"))
+        self.assertIsInstance(row["n"], int)
+        text = pull.render_text(report)
+        self.assertIn("✂ Sat 7 · yesterday · cut off mid-task, or left at a permission prompt", text)
+        self.assertNotIn("Running the build", text)          # what it said before is not a question to you
+        self.assertIn("**%d** · Sat 7" % row["n"], pull.markdown(text))
+
+    def test_the_hook_saw_the_turn_end(self) -> None:
+        sid = self.killed("shop", self.ago(days=1))
+        self.gather()
+        self.ledger().set_status(self.ledger().open_items()[0]["id"], "done", now=NOW)
+        path = next(self.projects.rglob(sid + ".jsonl"))
+        with open(str(path), "a") as f:   # a newer step whose turn ended, without its last words
+            f.write(json.dumps(dict(Synth.tool("Read", {}), sessionId=sid, timestamp=iso(self.ago(hours=5)))) + "\n")
+        os.utime(str(path), (self.ago(hours=5).timestamp(),) * 2)
+        self.stop(sid, "Stop", "clean", "no_question", self.ago(hours=5) + timedelta(seconds=1))
+        self.assertEqual(self.gather().rows, [])
+        self.assertEqual(self.ledger().open_items(), [])     # the closed item was not reopened
+
+    def test_the_hook_and_the_file_in_the_same_second(self) -> None:
+        at = self.ago(days=1)
+        for project, cut, stop, listed in (("shop", 50, 900, False), ("api", 900, 50, True), ("web", 900, 0, False)):
+            sid = self.killed(project, at + timedelta(milliseconds=cut))   # 0 = an older hook: no fraction
+            path = next(self.projects.rglob(sid + ".jsonl"))
+            path.write_text(path.read_text().replace(iso(at), iso(at)[:19] + ".%03dZ" % cut))
+            os.utime(str(path), (at.timestamp(),) * 2)
+            self.stop(sid, "Stop", "clean", "no_question", at)
+            stops = self.home / "stops.jsonl"
+            text = stops.read_text().splitlines()
+            last = dict(json.loads(text[-1]), at=timeutil.to_iso_ms(at + timedelta(milliseconds=stop)) if stop else timeutil.to_iso(at))
+            stops.write_text("\n".join(text[:-1] + [json.dumps(last)]) + "\n")
+            self.assertEqual(sid in [r["session_uuid"] for r in self.gather().rows], listed, project)
+
+    def test_a_question_only_the_hook_saw(self) -> None:
+        sid = self.killed("shop", self.ago(days=1))
+        self.stop(sid, "Stop", "open_question", "trailing_q", self.ago(days=1) + timedelta(seconds=1))
+        report = self.gather()
+        self.assertEqual([(r["session_uuid"], r["kind"]) for r in report.rows], [(sid, "question")])
+        self.assertNotIn("Running the build", pull.render_text(report))
+
+    def test_what_you_closed_stays_closed(self) -> None:
+        sid = self.s.question("shop", self.ago(days=2))
+        self.gather()
+        self.ledger().set_status(self.ledger().open_items()[0]["id"], "done", now=NOW)
+        path = next(self.projects.rglob(sid + ".jsonl"))
+        with open(str(path), "a") as f:
+            for entry in (Synth.tool("TodoWrite", {"todos": [{"content": "x", "status": "pending"}]}),
+                          Synth.text("That's done.")):
+                f.write(json.dumps(dict(entry, sessionId=sid, timestamp=iso(self.ago(days=1)))) + "\n")
+        os.utime(str(path), (self.ago(days=1).timestamp(),) * 2)
+        report = self.gather()
+        self.assertEqual((report.rows, report.plans), ([], []))
+
+    def test_a_long_tool_call_opens_no_item(self) -> None:
+        sid = self.killed("shop", self.ago(hours=1))
+        live = {sid: agents.LiveState("background", "working")}
+        self.assertEqual(self.gather(live=live).counts["active"], 1)
+        self.assertEqual(self.ledger().open_items(), [])
+        self.assertEqual([r["kind"] for r in self.gather(live={}).rows], ["cut_off"])   # it died later
+
+    def test_a_running_session_is_not_cut_off(self) -> None:
+        sid = self.killed("shop", self.ago(days=1))
+        report = self.gather(live={sid: agents.LiveState("background", "working")})
+        self.assertEqual((report.rows, report.counts["active"]), ([], 1))
+
+    def test_what_claude_code_says_about_background_sessions(self) -> None:
+        cut = self.killed("shop", self.ago(days=1))
+        done = self.s.clean("api", self.ago(days=1))
+        empty = self.s.write("web", [dict(Synth.text(""), type="system", subtype="turn_duration")], self.ago(days=1))
+        text = pull.render_text(self.gather(live={cut: agents.LiveState("background", "stopped"),
+                                                  done: agents.LiveState("background", "stopped"),
+                                                  empty: agents.LiveState("background", "failed")}))
+        self.assertIn("background session was stopped mid-task", text)
+        self.assertIn("background session failed mid-task", text)
+        self.assertIn("2 waiting on you", text)              # stopping a finished session is not news
+
+    def test_what_a_blocked_session_waits_for(self) -> None:
+        sid = self.s.clean("shop", self.ago(days=1))
+        live = agents.parse([{"sessionId": sid, "kind": "background", "state": "blocked",
+                              "waitingFor": "permission prompt"}])
+        self.assertIn("blocked on you: waiting for a permission prompt", self.text(live=live))
+        odd = agents.parse([{"sessionId": sid, "kind": "background", "state": "blocked", "waitingFor": "rm -rf secret"}])
+        self.assertNotIn("secret", self.text(live=odd))
+
+    def test_a_folder_that_is_gone(self) -> None:
+        sid = self.s.question("shop", self.ago(days=1), gone=True)
+        report = self.gather()
+        self.assertEqual((report.rows[0]["folder_gone"], report.rows[0]["resume"]), (True, "claude --resume " + sid))
+        text = pull.render_text(report)
+        self.assertIn("its folder is gone", text)
+        self.assertNotIn("cd ", text)
+
+    def test_a_desktop_session(self) -> None:
+        sid = self.s.write("shop", [dict(Synth.text("Teal or coral?"), entrypoint="claude-desktop")], self.ago(days=25))
+        report = self.gather("30d")
+        self.assertTrue(report.rows[0]["resume"].endswith("claude --desktop --resume " + sid))
+        self.assertIsNone(report.rows[0]["deletes_at"])      # the desktop app keeps its sessions
+        self.settings(cleanupPeriodDays=30, desktopSessionCleanupPeriodDays=28)
+        self.assertEqual(self.gather("30d").rows[0]["deletes_in_days"], 5)
+
+
+# ---- days left before deletion (contract 16.24) -------------------------------------------------------
+
+class DeletionTests(PullCase):
+    def test_the_ones_about_to_go_come_first_whatever_the_window(self) -> None:
+        new = self.s.question("shop", self.ago(days=2))
+        late = self.s.question("api", self.ago(days=25))
+        later = self.s.question("docs", self.ago(days=24))
+        self.s.question("web", self.ago(days=15))            # outside the window, not urgent: left out
+        self.s.clean("web", self.ago(days=26))
+        self.s.question("web", self.ago(days=26), text=OFFER)  # a polite offer is not worth the alarm
+        report = self.gather("7d")
+        self.assertEqual([r["session_uuid"] for r in report.expiring], [late, later])
+        self.assertEqual({r["session_uuid"]: r["deletes_in_days"] for r in report.rows}, {new: 28, late: 5, later: 6})
+        self.assertEqual((report.counts["checked"], report.counts["clean"], report.counts["waiting"]), (3, 0, 3))
+        text = pull.render_text(report)
+        self.assertLess(text.index("Deleted soon (7 days or less left): 2"), text.index("api ─"))
+        self.assertLess(text.index("api ─"), text.index("docs ─"))
+        self.assertLess(text.index("docs ─"), text.index("Everything else waiting on you: 1"))
+        self.assertIn("deleted in about 5 days", text)
+        self.assertIn('put "cleanupPeriodDays": 365 in ', text)
+        self.assertIn("**Deleted soon", pull.markdown(text))
+        self.assertEqual(len(self.gather("today").expiring), 2)
+
+    def test_a_failed_background_one_about_to_go(self) -> None:
+        sid = self.s.write("api", [dict(Synth.text("API Error: 500"), isApiErrorMessage=True, error="server_error")],
+                           self.ago(days=25))
+        for window in ("7d", "30d"):
+            report = self.gather(window, live={sid: agents.LiveState("background", "failed")})
+            self.assertEqual([r["session_uuid"] for r in report.expiring], [sid], window)
+
+    def test_the_receipt_counts_its_own_window(self) -> None:
+        self.s.question("api", self.ago(days=25))
+        text = pull.render_receipt(self.gather("7d"))
+        self.assertIn("0 sessions in 0 projects checked", text)
+        self.assertNotIn("✓", text)
+
+    def test_a_deleted_file_is_not_listed(self) -> None:
+        sid = self.s.question("api", self.ago(days=5))
+        self.s.clean("shop", self.ago(days=1))
+        self.assertEqual(len(self.gather("90d").rows), 1)
+        next(self.projects.rglob(sid + ".jsonl")).unlink()
+        self.assertEqual(self.gather("90d").rows, [])
+
+    def test_one_open_in_a_terminal_about_to_go(self) -> None:
+        sid = self.s.question("api", self.ago(days=25))
+        report = self.gather("7d", live={sid: agents.LiveState("interactive", "idle", 9)})
+        self.assertEqual([r["session_uuid"] for r in report.expiring], [sid])
+
+    def test_a_blocked_one_about_to_go(self) -> None:
+        sid = self.s.question("api", self.ago(days=25))
+        report = self.gather("7d", live={sid: agents.LiveState("background", "blocked")})
+        self.assertEqual([(r["session_uuid"], r["kind"], r["deletes_in_days"]) for r in report.expiring],
+                         [(sid, "agent_blocked", 5)])
+
+    def test_a_handled_one_stays_handled(self) -> None:
+        self.s.question("api", self.ago(days=25))
+        report = self.gather("7d")
+        self.ledger().set_status(report.rows[0]["id"], "done", now=NOW)
+        self.assertEqual(self.gather("7d").rows, [])
+
+    def test_the_advice_never_shortens(self) -> None:
+        for days, expected in ((30, ": 365 "), (365, ": 3650 "), (730, ": 3650 ")):
+            self.settings(cleanupPeriodDays=days)
+            self.assertIn(expected, " ".join(retention.advice(retention.policy(self.cfg()))))
+        self.settings(cleanupPeriodDays=3650)
+        self.assertEqual(len(retention.advice(retention.policy(self.cfg()))), 1)
+
+    def test_settings(self) -> None:
+        self.s.question("api", self.ago(days=25))
+        cases = (({}, 5), ({"cleanupPeriodDays": 60}, None), ({"cleanupPeriodDays": 20}, 0),
+                 ({"cleanupPeriodDays": 0}, None), ({"cleanupPeriodDays": "30"}, None))
+        for values, left in cases:
+            with self.subTest(settings=values):
+                self.settings(**values)
+                rows = self.gather("7d").rows
+                self.assertEqual([r["deletes_in_days"] for r in rows], [] if left is None else [left])
+        (self.root / "settings.json").write_text("{not json")   # Claude Code does not clean up then
+        self.assertEqual(self.gather("7d").rows, [])
+
+    def test_an_organization_sets_the_number(self) -> None:
+        self.settings(cleanupPeriodDays=365)
+        self.settings("managed.json", cleanupPeriodDays=26)
+        self.s.question("api", self.ago(days=25))
+        text = self.text("7d")
+        self.assertIn("deleted in about 1 day", text)
+        self.assertIn("Your organization sets that number", text)
+
+    def test_no_date_when_claude_code_is_not_deleting(self) -> None:
+        # Still here 60 days on while Claude Code was in use yesterday: nothing is deleting it.
+        self.s.question("api", self.ago(days=60))
+        self.s.question("shop", self.ago(days=1))
+        report = self.gather("90d")
+        self.assertEqual(sorted(str(r["deletes_in_days"]) for r in report.rows), ["29", "None"])
+        self.assertEqual(report.expiring, [])
+
+    def test_the_file_is_read_never_written(self) -> None:
+        self.settings(cleanupPeriodDays=30)
+        before = (self.root / "settings.json").read_bytes()
+        self.s.question("api", self.ago(days=25))
+        self.text("7d")
+        self.assertEqual((self.root / "settings.json").read_bytes(), before)
+
+
+# ---- open plan steps (contract 16.25) -----------------------------------------------------------------
+
+class PlanStepTests(PullCase):
+    def todos(self, *states: str) -> Dict[str, Any]:
+        return Synth.tool("TodoWrite", {"todos": [{"content": "zebra step", "status": s} for s in states]})
+
+    def test_the_count_of_a_session_that_went_on(self) -> None:
+        sid = self.s.write("shop", [self.todos("pending"), Synth.text("Half done.")], self.ago(days=1))
+        self.assertEqual(len(self.gather().plans), 1)
+        path = next(self.projects.rglob(sid + ".jsonl"))
+        with open(str(path), "a") as f:
+            for entry in (self.todos("completed"), Synth.tool("Bash", {"command": "make"})):
+                f.write(json.dumps(dict(entry, sessionId=sid, timestamp=iso(self.ago(minutes=10)))) + "\n")
+        os.utime(str(path), (self.ago(minutes=10).timestamp(),) * 2)
+        (row,) = self.gather(live={sid: agents.LiveState("background", "blocked")}).rows
+        self.assertEqual((row["kind"], row["open_steps"]), ("agent_blocked", None))
+        path.write_text(path.read_text().replace('"completed"', '"pending"'))
+        os.utime(str(path), (self.ago(minutes=10).timestamp(),) * 2)
+        (row,) = self.gather(live={sid: agents.LiveState("background", "blocked")}).rows
+        self.assertEqual((row["open_steps"], row["total_steps"]), (1, 1))
+
+    def test_an_offer_with_steps_open_has_no_number(self) -> None:
+        self.s.write("shop", [self.todos("pending"), Synth.text(OFFER)], self.ago(days=1))
+        (row,) = self.gather().plans
+        self.assertEqual((row["n"], row["id"]), (None, None))
+        text = pull.markdown(pull.render_text(self.gather()))
+        self.assertIn("1 of 1 plan step open", text)
+        self.assertNotIn("**1**", text)              # the count is not a number to close
+        report = self.gather()
+        report.marks = True                          # as `ghosted report --markdown --plain` does
+        text = pull.markdown(pull.render_text(report, plain=True))
+        self.assertIn("1 of 1 plan step open", text)
+        self.assertNotIn("**1**", text)
+        self.assertNotIn("☐", text)
+
+    def test_counted_never_quoted(self) -> None:
+        asked = self.s.write("shop", [self.todos("completed", "pending", "pending"), Synth.text(Q_STICKY)], self.ago(days=1))
+        ended = self.s.write("api", [self.todos("completed", "in_progress"), Synth.text("That's the first half.")], self.ago(days=1))
+        self.s.write("docs", [self.todos("completed"), Synth.text("All done.")], self.ago(days=1))
+        report = self.gather()
+        self.assertEqual([r["session_uuid"] for r in report.rows], [asked])
+        self.assertEqual([(r["session_uuid"], r["open_steps"], r["total_steps"]) for r in report.plans], [(ended, 1, 2)])
+        text = pull.render_text(report)
+        self.assertIn("2 of 3 plan steps open", text)
+        self.assertIn("Plan steps left open (nothing else waits on you there): 1", text)
+        self.assertIn("1 waiting on you", text)              # a list left unticked is not a question to you
+        self.assertIn("claude --resume " + ended, pull.markdown(text))
+        for path, content in self.files_under_home().items():
+            self.assertNotIn("zebra", content, os.path.basename(path))
+        self.assertNotIn("zebra", text + pull.render_json(report, quotes=True))
+
+
 # ---- JSON and privacy -----------------------------------------------------------------------------
 
 class JsonPrivacyTests(PullCase):
@@ -902,7 +1184,8 @@ class JsonPrivacyTests(PullCase):
         self.assertNotIn(Q_BOX, plain_json)
         data = json.loads(plain_json)
         self.assertEqual(set(data), {"version", "generated_at", "window", "first_run", "older", "project", "counts", "sources",
-                                     "scan", "drift", "rows", "quiet_projects", "unsaved", "shared_now"})
+                                     "scan", "drift", "rows", "quiet_projects", "unsaved", "shared_now",
+                                     "plans", "retention"})
         self.assertEqual(set(data["counts"]), {"checked", "clean", "waiting", "soft", "active", "handled",
                                                "automated", "also_open", "unsaved"})
         self.assertTrue(all("quote" not in r for r in data["rows"]))

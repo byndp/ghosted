@@ -10,6 +10,7 @@ Build contract (interfaces, formats, rules): `docs/contract.md`. Read it before 
 - Real-session fixtures + benchmark (local only, prints ids/verdicts only): `python3 tests/real/benchmark.py`
 - CLI: `ghosted --help` (`bin/ghosted`; `ghosted install --bin` links it, the plugin's `bin/` puts it on PATH). Data lives in `~/.ghosted/`.
 - Report: `ghosted report [today|Nd] [--soft] [--json] [--plain]`.
+- Follow-up: `ghosted followup` (dry run; contract 16.26). A dev session never runs `--send` or `--daily` on real sessions.
 - Plugin check: `claude plugin validate .`. Skill test against synthetic data only:
   `GHOSTED_HOME=<tmp> GHOSTED_PROJECTS_DIR=<tmp> claude -p --plugin-dir . "/ghosted 7d"`.
   Sessions launched from a temp folder are skipped (contract 16.13): synthetic sessions there need

@@ -99,7 +99,7 @@ def make_record(payload: Mapping[str, Any], cfg: Any, now: Any = None) -> Option
 
     when = timeutil.now_utc() if now is None else timeutil.parse_iso(now)
     return {
-        "at": timeutil.to_iso(when),
+        "at": timeutil.to_iso_ms(when),
         "session_id": session_id,
         "event": event,
         "verdict": verdict,
@@ -144,6 +144,9 @@ def stop_verdict(payload: Mapping[str, Any], cfg: Any) -> Optional[Tuple[str, st
 
     summary = transcript.parse_transcript(path, head=False, max_tail_bytes=MAX_TAIL_BYTES)
     ending = classify.classify(summary, patterns, getattr(cfg, "handoff_patterns", None))
+    if ending.verdict == classify.CUT_OFF:
+        # The Stop hook runs because the turn ended; its last lines are just not in the file yet.
+        return classify.CLEAN, classify.TOOL_USE_AFTER_FINAL
     return ending.verdict, ending.reason
 
 

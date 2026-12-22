@@ -37,11 +37,11 @@ Each file's entries share one UUID `sessionId`. To feed a fixture to the detecto
 | neg_safe_to_clear.jsonl | clean | no_question | ends "Safe to clear." |
 | neg_qa_session.jsonl | clean | no_question | one human question, one statement answer, no tools |
 | neg_answered_then_committed.jsonl | clean | no_question | question answered by the human, then "Committed." |
-| neg_question_then_queued_human.jsonl | clean | human_after_final | question, then a human `queued_command` attachment (origin kind human) |
-| neg_question_then_pasted_content.jsonl | clean | human_after_final | question, then a human `<pasted_content ...>` message (with a system-reminder) |
+| pos_cut_queued_prompt.jsonl | cut_off | no_reply | question, then a human `queued_command` attachment (origin kind human); no reply came (clean until classifier v4) |
+| pos_cut_pasted_prompt.jsonl | cut_off | no_reply | question, then a human `<pasted_content ...>` message (with a system-reminder); no reply came (clean until classifier v4) |
 | neg_qmark_only_in_url.jsonl | clean | no_question | the only `?` is inside a URL query string |
 | neg_qmark_only_in_code.jsonl | clean | no_question | the only `?` is inside inline code |
-| neg_question_then_tool_use.jsonl | clean | tool_use_after_final | "Should I also update the docs? Doing that now." then tool_use + tool_result |
+| pos_cut_after_tool.jsonl | cut_off | result_no_reply | "Should I also update the docs? Doing that now." then tool_use + tool_result and nothing after: killed mid-task (clean until classifier v4) |
 | neg_anything_else.jsonl | clean | ignored_tail | "Done. ... Anything else?" (default ignore pattern) |
 | auto_sdk_cli_question.jsonl | open_question | offer_q | **automation fixture**: `entrypoint` sdk-cli on every entry. The classifier still says open_question; the detector must mark it `automated` |
 | neg_api_server_error.jsonl | api_error | server_error | a question, a human "yes", then a final server_error API error (529): recorded, never alerted |
@@ -51,6 +51,9 @@ Each file's entries share one UUID `sessionId`. To feed a fixture to the detecto
 | neg_interrupted_by_user.jsonl | clean | human_after_final | question-looking text, then `[Request interrupted by user]` |
 | neg_malformed_lines.jsonl | clean | no_question | truncated JSON, non-JSON, JSON array/string, blank, binary junk, and a partial last line with no newline, all holding `?` or "want me to"; otherwise ends clean |
 | neg_limit_words_in_long_prose.jsonl | clean | no_question | a 300+ character reply that quotes the limit wording: not a usage limit (limit text is only trusted on a short final text) |
+| neg_turn_ended_without_text.jsonl | clean | tool_use_after_final | a tool result with no text after it, then `turn_duration`: the turn ended, so it was not cut off |
+| neg_tool_refused.jsonl | clean | tool_use_after_final | the user refused the tool call, which stops the turn |
+| neg_reply_about_a_limit.jsonl | clean | no_question | a short reply that opens with "You've hit your daily limit on the staging key, so ...": a sentence, not the banner |
 
 Not committed: `tests/test_transcript.py` builds a large transcript at runtime (a final question
 followed by more than 600 KiB of non-human lines) so the tail window has to expand.
