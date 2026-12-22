@@ -16,6 +16,7 @@ settings file.
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 from dataclasses import dataclass
@@ -81,15 +82,32 @@ def policy(cfg: Any) -> Policy:
         tables = managed + [_read(user)]
         days = next((_days(t[KEY]) for t in tables if t.get(KEY) is not None), DEFAULT_DAYS)
         desktop = next((_days(t[DESKTOP_KEY]) for t in tables if t.get(DESKTOP_KEY) is not None), None)
-        if desktop is not None:
+        if any(t.get(KEY) is not None for t in managed):
+            desktop = days  # an organization's number covers desktop sessions, and their own setting is ignored
+        elif desktop is not None:
             desktop = max(desktop, days)
-        elif any(t.get(KEY) is not None for t in managed):
-            desktop = days  # an organization's number covers desktop sessions too (the docs say so)
         home = os.path.expanduser("~") + os.sep
         shown = "~" + os.sep + user[len(home):] if user.startswith(home) else user
         return Policy(days, desktop, any(t.get(KEY) is not None for t in managed), shown)
     except _Broken:
         return Policy(None, None)
+
+
+def managed_access() -> bool:
+    """Whether an organization's settings on this computer give Claude rights of their own (allow
+    rules, more folders), or can't be read. Such rights also hold in a followed-up session."""
+    try:
+        for path in [p for main in MANAGED_PATHS
+                     for p in [main] + sorted(glob.glob(glob.escape(main[:-len(".json")]) + ".d/*.json"))]:
+            table = _read(path)
+            rights = table.get("permissions")
+            if rights is not None and not isinstance(rights, dict):
+                return True
+            if rights and (rights.get("allow") or rights.get("additionalDirectories")):
+                return True
+    except _Broken:
+        return True
+    return False
 
 
 def deletes_at(rules: Policy, mtime: Any, desktop: bool = False,

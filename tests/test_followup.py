@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
 
-from core import agents, cli, followup, pull
+from core import agents, cli, followup, pull, retention
+from core.ledger import Ledger
 from tests.test_pull import GIT, NOW, Q_STICKY, PullCase, Synth, git
 
 OK = json.dumps({"subtype": "success", "is_error": False, "result": "zebra secret"}).encode()
@@ -90,6 +91,181 @@ class CandidateTests(FollowupCase):
         self.assertIn("still open", why[open_])
         self.assertIn("waiting for you", why[blocked])
         self.assertNotIn(busy, why)
+
+    def move(self, sid: str, new: Path, app: bool = True, write: bool = True) -> None:
+        """What the desktop app does: the file goes under the new folder's name, and new entries say so."""
+        old = next(self.s.projects.glob("*/%s.jsonl" % sid))
+        folder = self.s.projects / "".join(c if c.isalnum() else "-" for c in str(new))
+        folder.mkdir(exist_ok=True)
+        when = old.stat().st_mtime
+        lines = old.read_text().splitlines()
+        if write:
+            last = dict(json.loads(lines[-1]), cwd=str(new))
+            lines[-1] = json.dumps(dict(last, entrypoint="claude-desktop") if app else last)
+        old.unlink()
+        (folder / old.name).write_text("\n".join(lines) + "\n")
+        os.utime(str(folder / old.name), (when, when))
+
+    def test_a_moved_session_shows_its_new_folder_and_is_never_sent(self) -> None:
+        self.repo("shop")
+        new = self.repo("api")
+        sid = self.s.question("shop", self.ago(days=1))
+        self.assertIsNone(self.why()[sid])            # stored under its first folder
+        self.move(sid, new, app=False)
+        self.later(1)
+        self.assertIn("moved", self.why()[sid])
+        row = next(r for r in self.gather().rows if r["session_uuid"] == sid)
+        self.assertEqual(row["project"], "api")
+        self.assertIn("api && claude --resume", row["resume"])
+
+    def test_a_file_that_moved_unchanged_is_read_again(self) -> None:
+        self.repo("shop")
+        new = self.repo("api")
+        sid = self.s.question("shop", self.ago(days=1))
+        path = next(self.s.projects.glob("*/%s.jsonl" % sid))
+        lines = path.read_text().splitlines()
+        path.write_text("\n".join(lines[:-1] + [json.dumps(dict(json.loads(lines[-1]), cwd=str(new)))]) + "\n")
+        when = self.ago(days=1).timestamp()
+        os.utime(str(path), (when, when))
+        self.assertIsNone(self.why()[sid])            # a plain cd so far
+        self.move(sid, new, write=False)
+        self.later(1)
+        self.assertIn("moved", self.why()[sid])
+        self.assertEqual(next(r for r in self.gather().rows if r["session_uuid"] == sid)["project"], "api")
+
+    def later(self, hours: int) -> None:
+        """The next scan runs later: one at the same instant is not newer, so it would be ignored."""
+        patch = mock.patch("tests.test_pull.NOW", NOW + timedelta(hours=hours))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_moved_session_that_is_blocked_now_shows_its_new_folder(self) -> None:
+        self.repo("shop")
+        new = self.repo("api")
+        sid = self.s.question("shop", self.ago(days=1))
+        self.gather()
+        self.move(sid, new)
+        self.later(1)
+        path = next(self.s.projects.glob("*/%s.jsonl" % sid))
+        with path.open("a") as f:
+            f.write(json.dumps(dict(json.loads(path.read_text().splitlines()[-1]), requestId="r")) + "\n")
+        when = (NOW + timedelta(minutes=59)).timestamp()
+        os.utime(str(path), (when, when))
+        row = next(r for r in self.gather(live={sid: agents.LiveState("background", "blocked")}).rows
+                   if r["session_uuid"] == sid)
+        self.assertEqual(row["project"], "api")
+        self.assertIn("api && claude --desktop --resume", row["resume"])
+        self.assertIsNone(row["deletes_at"])
+
+    def test_a_moved_session_that_ended_well_gets_its_new_command(self) -> None:
+        self.repo("shop")
+        new = self.repo("api")
+        sid = self.s.question("shop", self.ago(days=1))
+        self.gather()
+        self.move(sid, new)
+        path = next(self.s.projects.glob("*/%s.jsonl" % sid))
+        last = json.loads(path.read_text().splitlines()[-1])
+        with path.open("a") as f:
+            f.write(json.dumps(dict(last, type="user", message={"role": "user", "content": "Teal."})) + "\n")
+            f.write(json.dumps(dict(last, message={"role": "assistant", "content": [{"type": "text", "text": "Done."}]})) + "\n")
+        when = self.ago(hours=20).timestamp()
+        os.utime(str(path), (when, when))
+        self.later(1)
+        self.gather()
+        item = Ledger(self.cfg()).find_by_session(sid)
+        self.assertTrue(item["looks_resolved"])
+        self.assertIn("api && claude --desktop --resume", item["resume"])
+
+    def test_a_moved_session_that_went_on_with_a_cd_is_never_sent(self) -> None:
+        self.repo("shop")
+        new, shared = self.repo("api"), self.repo("shared")
+        sid = self.s.question("shop", self.ago(days=1))
+        self.move(sid, new, app=False)
+        path = next(self.s.projects.glob("*/%s.jsonl" % sid))
+        path.write_text(path.read_text().replace('"cwd": "%s"' % new, '"cwd": "%s"' % shared))
+        when = self.ago(days=1).timestamp()
+        os.utime(str(path), (when, when))
+        self.assertIn("moved", self.why()[sid])
+
+    def test_changed_settings_count_for_sessions_already_read(self) -> None:
+        self.repo("shop")
+        sid = self.s.question("shop", self.ago(days=1))
+        self.assertIsNone(self.why()[sid])
+        cfg = self.cfg()
+        cfg.skip_first_prompt_patterns = ["^Please work on"]
+        self.later(1)
+        self.assertNotIn(sid, [r["session_uuid"] for r in self.gather(cfg=cfg).rows])
+        self.later(2)
+        self.assertIn(sid, [r["session_uuid"] for r in self.gather().rows])   # and back again
+
+    def test_changed_settings_count_after_another_profile_was_read(self) -> None:
+        self.repo("shop")
+        sid = self.s.question("shop", self.ago(days=1))
+        self.gather()
+        changed, other = self.cfg(), self.cfg()
+        for cfg in (changed, other):
+            cfg.skip_first_prompt_patterns = ["^Please work on"]
+        other.projects_dir = self.root / "other" / "projects"
+        other.projects_dir.mkdir(parents=True)
+        self.later(1)
+        self.gather(cfg=other)
+        self.later(2)
+        self.assertNotIn(sid, [r["session_uuid"] for r in self.gather(cfg=changed).rows])
+
+    def test_a_limit_that_moved_shows_its_new_folder_before_the_reset(self) -> None:
+        self.repo("shop")
+        new = self.repo("api")
+        sid = self.s.limit_session("shop", self.ago(hours=2), resets=self.ago(hours=-3))
+        path = next(self.s.projects.glob("*/%s.jsonl" % sid))
+        lines = path.read_text().splitlines()
+        path.write_text("\n".join(lines[:-1] + [json.dumps(dict(json.loads(lines[-1]), cwd=str(new)))]) + "\n")
+        when = self.ago(hours=2).timestamp()
+        os.utime(str(path), (when, when))
+        self.gather()
+        self.move(sid, new, write=False)              # not a byte of it changes
+        self.later(1)
+        row = next(r for r in self.gather().rows if r["session_uuid"] == sid)
+        self.assertIn("api && claude --resume", row["resume"])
+
+    def test_a_moved_session_still_running_counts_for_its_new_project(self) -> None:
+        self.repo("shop")
+        new = self.repo("api")
+        sid = self.s.question("shop", self.ago(days=1))
+        self.gather()
+        self.move(sid, new)
+        self.later(1)
+        path = next(self.s.projects.glob("*/%s.jsonl" % sid))
+        with path.open("a") as f:
+            f.write(path.read_text().splitlines()[-1] + "\n")
+        when = (NOW + timedelta(minutes=59)).timestamp()
+        os.utime(str(path), (when, when))
+        self.assertEqual(self.gather(project="api").counts["active"], 1)
+        self.assertEqual(self.gather(project="shop").counts["active"], 0)
+
+    def test_nothing_is_sent_when_managed_settings_give_more_access(self) -> None:
+        main = self.root / "managed-settings.json"
+        extra = self.root / "managed-settings.d"
+        extra.mkdir()
+        cases = (("{}", None, False), ('{"permissions": {"deny": ["Bash"]}}', None, False),
+                 ('{"permissions": {"additionalDirectories": ["/x"]}}', None, True),
+                 ('{"permissions": {"allow": ["Edit(//x/**)"]}}', None, True), ("{broken", None, True),
+                 ("{}", '{"permissions": {"allow": ["Edit(//x/**)"]}}', True))
+        for text, more, refused in cases:
+            with self.subTest(text=text, more=more), mock.patch.object(retention, "MANAGED_PATHS", (str(main),)):
+                main.write_text(text)
+                (extra / "a.json").write_text(more or "{}")
+                self.assertEqual(retention.managed_access(), refused)
+                why = followup.cannot_send(self.cfg(), {"CLAUDE_CONFIG_DIR": str(self.s.projects.parent)})
+                self.assertEqual(why is not None and "organization" in why, refused, why)
+
+    def test_a_session_used_in_the_desktop_app_is_never_sent(self) -> None:
+        self.repo("shop")
+        entries = [Synth.text("Started."), {"type": "user", "entrypoint": "claude-desktop",
+                                            "message": {"role": "user", "content": "Go on."}},
+                   Synth.text("Which banner should it use?"),
+                   {"type": "user", "message": {"role": "user", "content": "Wait."}}, Synth.text("Teal or coral?")]
+        sid = self.s.write("shop", entries, self.ago(days=1))
+        self.assertIn("desktop app", self.why()[sid])
 
     def test_the_home_folder_is_refused(self) -> None:
         folder = self.repo("shop")
@@ -303,6 +479,21 @@ class SendTests(FollowupCase):
             return r
         self.send(fresh=stale, report=report)
         self.assertEqual(self.calls, [])
+
+    def test_settings_changed_within_the_same_second(self) -> None:
+        self.repo("shop")
+        self.s.question("shop", self.ago(days=1), text="Which color?")
+        self.gather()
+        cfg = self.cfg()
+        cfg.ignore_tail_patterns = [r"Which color\?$"]
+        report = self.gather(cfg=cfg, live={})        # the same instant: the ledger keeps the older reading
+        ready = [r for r, w in followup.candidates(report, {}) if w is None]
+        self.assertEqual(len(ready), 1)
+        followup.send(cfg, report, ready, exe="/x/claude", env={"HOME": "/h"}, cap=3,
+                      fresh=lambda: self.gather(cfg=cfg, live={}), live=lambda: {}, say=self.said.append,
+                      now=lambda: NOW, runner=lambda *a: self.calls.append(a) or (0, OK))
+        self.assertEqual(self.calls, [])
+        self.assertIn("settings changed", " ".join(self.said))
 
     def test_the_last_look(self) -> None:
         sid = self.killed("shop")

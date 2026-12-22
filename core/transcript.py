@@ -182,7 +182,10 @@ class SessionSummary:
     """What a transcript says about how its session ended. Text fields are not in the repr.
 
     Head fields (first HEAD_LINES lines, main-chain conversation entries only):
-      launch_cwd        first ``cwd`` (fallback: the cwd of the final text's entry)
+      launch_cwd        first ``cwd`` (fallback: the cwd of the final text's entry); for a session
+                        that moved, the folder its file is stored under (``home_cwd``)
+      moved             the file is not stored under the folder the session started in, whether or not
+                        ``launch_cwd`` could be worked out: never followed up unattended
       entrypoints       every ``entrypoint`` value ("cli", "sdk-cli")
       first_human_text  the first human prompt, wrappers removed ("" when image-only; None if none)
       version           first ``version``
@@ -224,6 +227,7 @@ class SessionSummary:
     size: int = 0
     mtime: Optional[float] = None
     launch_cwd: Optional[str] = None
+    moved: bool = False
     entrypoints: Set[str] = field(default_factory=set)
     first_human_text: Optional[str] = field(default=None, repr=False)
     git_branch: Optional[str] = None
@@ -644,7 +648,7 @@ class _Head:
 class _Tail:
     __slots__ = ("final", "human_after", "tool_after", "last_ts", "tool", "tool_open", "tool_input", "le_add",
                  "human_seen", "cut", "cut_ts", "open_tools", "entrypoint",
-                 "questions", "stopped", "interrupted", "message", "entries")
+                 "questions", "stopped", "interrupted", "message", "entries", "cwd")
 
     def __init__(self) -> None:
         self.final: Optional[Dict[str, Any]] = None
@@ -668,6 +672,7 @@ class _Tail:
         self.stopped = False      # the turn is over; a result written late changes nothing
         self.interrupted = False  # and the user is who ended it
         self.message: Any = None  # the reply the open tool calls belong to
+        self.cwd: Optional[str] = None  # the last one recorded
         self.entries = 0
 
     def _cut(self, how: Optional[str], ts: Optional[str]) -> None:
@@ -703,6 +708,7 @@ class _Tail:
         ts = _nonblank_str(entry.get("timestamp"))
         if ts:
             self.last_ts = ts
+            self.cwd = _nonblank_str(entry.get("cwd")) or self.cwd
         self.entrypoint = _nonblank_str(entry.get("entrypoint")) or self.entrypoint
         etype = _type(entry)
         if etype == "system":
@@ -809,15 +815,44 @@ class _Tail:
         return self.final is not None and self.last_ts is not None and self.human_seen
 
 
+_NOT_SLUG_RE = re.compile(r"[^A-Za-z0-9]")
+
+
+def _stored_under(cwd: str, path: str) -> bool:
+    """Whether Claude Code keeps the sessions of ``cwd`` in the directory ``path`` is in."""
+    return _NOT_SLUG_RE.sub("-", cwd) == os.path.basename(os.path.dirname(path))
+
+
+def home_cwd(path: Optional[str], first: Optional[str], last: Optional[str]) -> Optional[str]:
+    """The folder a session belongs to: ``first``, unless the session moved (contract 16.23).
+
+    A session moved to another folder (the desktop app does it) has its file under the new folder's
+    name. The last ``cwd`` alone does not say so, since a plain ``cd`` changes it too: only ``last``
+    or a folder above it that the file is really stored under counts. Two folders can share a stored
+    name (``a-b`` and ``a/b``), so this is good for showing, not for giving rights (``moved``).
+    """
+    if path is None or first is None or last is None:
+        return first
+    stored = os.path.basename(os.path.dirname(path))
+    if _stored_under(first, path) or not os.path.isabs(last) or os.path.normpath(last) != last:
+        return first
+    folder = last[:len(stored)]  # a stored name is as long as its folder, so only this one can match
+    whole = last[len(stored):len(stored) + 1] in ("", os.sep)
+    return folder if whole and _NOT_SLUG_RE.sub("-", folder) == stored else first
+
+
 def _summary(uuid: str, path: Optional[str], size: int, mtime: Optional[float], head: _Head, tail: _Tail,
              drift: _Drift) -> SessionSummary:
     final = tail.final or {}
+    first = head.cwd or final.get("cwd")
+    home = home_cwd(path, first, tail.cwd)
     return SessionSummary(
         session_uuid=uuid,
         path=path,
         size=size,
         mtime=mtime,
-        launch_cwd=head.cwd or final.get("cwd"),
+        launch_cwd=home,
+        moved=path is not None and first is not None and not _stored_under(first, path),
         entrypoints=set(head.entrypoints),
         first_human_text=head.first_human,
         git_branch=final.get("branch") or head.branch,
@@ -851,8 +886,41 @@ def _summary(uuid: str, path: Optional[str], size: int, mtime: Optional[float], 
 # --------------------------------------------------------------------------- plan steps
 
 # A line that can change the task list holds one of these; every other line is skipped undecoded.
-_STEP_MARKS = (b'"TaskCreate"', b'"TaskUpdate"', b'"TodoWrite"', b'"task"')
+_STEP_MARKS = (b'"TaskCreate"', b'"TaskUpdate"', b'"TodoWrite"', b'"task"', b'"mcp__ccd_turn__')
 _DONE_STATUSES = frozenset(("completed", "deleted", "cancelled"))
+# The desktop app's own plan (contract 16.25).
+_APP_PLAN = "mcp__ccd_turn__update_plan"
+_APP_WRAP_UP = "mcp__ccd_turn__wrap_up"
+_APP_MAX_STEPS = 12
+
+
+def _app_plan(states: List[str], name: str, given: Dict[str, Any]) -> List[str]:
+    """The desktop app's step states after one of its calls went through, by the app's own rules."""
+    if name == _APP_WRAP_UP:
+        return ["completed"] * len(states)  # wrapping up a turn checks off the whole list
+    items = given.get("items")
+    if isinstance(items, list):  # the whole list; anything else in the call is ignored
+        kept = [i.get("status") for i in items if isinstance(i, dict) and _nonblank_str(i.get("content"))]
+        return [s if s in ("completed", "in_progress") else "pending" for s in kept[:_APP_MAX_STEPS]]
+    out = list(states)
+    done = given.get("done")
+
+    def named(n: Any) -> bool:
+        return isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= len(out)
+
+    for n in done if isinstance(done, list) else ():
+        if named(n):
+            out[n - 1] = "completed"
+    if named(given.get("start")):
+        out[given["start"] - 1] = "in_progress"
+    if given.get("advance") is True or given.get("advance") == "true":
+        now = out.index("in_progress") if "in_progress" in out else -1
+        if now >= 0:
+            out[now] = "completed"
+        waiting = [i for i, s in enumerate(out) if s == "pending"]
+        if waiting:
+            out[next((i for i in waiting if i > now), waiting[0])] = "in_progress"
+    return out
 
 
 def _step_done(status: Any) -> bool:
@@ -871,19 +939,22 @@ def plan_steps(path: Union[str, "os.PathLike[str]"]) -> Optional[Tuple[int, int]
     (contract 16.23). Counts only: a step's text is never kept.
 
     ``TodoWrite`` carries the whole list each time. ``TaskCreate`` adds one step, whose id is in the
-    result (``toolUseResult.task.id``), and ``TaskUpdate`` changes one by ``taskId``. Steps can sit
+    result (``toolUseResult.task.id``), and ``TaskUpdate`` changes one by ``taskId``. The desktop app
+    has its own plan tool, whose calls count once their result came back. Steps can sit
     anywhere in the file, so all of it is read, but only lines with a step mark are decoded.
     Raises OSError like the other readers.
     """
     todo: Optional[Tuple[int, int]] = None
-    newest = ""                   # "todo" or "task": a session that used both tools: the list it used last counts
+    newest = ""                   # "todo", "task" or "app": of several lists, the one used last counts
+    app: List[str] = []           # the desktop app's plan: one state a step
+    asked: Dict[str, Tuple[str, Dict[str, Any]]] = {}  # its calls (name, input), until their result
     writing: Dict[str, Any] = {}  # TodoWrite call -> the state before it, until its result
     updating: Dict[str, Tuple[str, str]] = {}  # TaskUpdate call -> (task id, status), until its result
     tasks: Dict[str, bool] = {}   # id -> still open
     creating: Set[str] = set()    # TaskCreate calls waiting for their result
     with open(os.fspath(path), "rb") as f:
         for raw in f:
-            if not (any(mark in raw for mark in _STEP_MARKS) or ((updating or writing) and b'"tool_result"' in raw)):
+            if not (any(mark in raw for mark in _STEP_MARKS) or ((updating or writing or asked) and b'"tool_result"' in raw)):
                 continue
             entry = _conversation(_decode(raw))
             if entry is None:
@@ -900,6 +971,8 @@ def plan_steps(path: Union[str, "os.PathLike[str]"]) -> Optional[Tuple[int, int]
                         states = [t.get("status") for t in given["todos"] if isinstance(t, dict)]
                         todo = (sum(1 for s in states if not _step_done(s)), len(states))
                         newest = "todo"
+                    elif name in (_APP_PLAN, _APP_WRAP_UP) and isinstance(block.get("id"), str):
+                        asked[block["id"]] = (name, given)
                     elif name == "TaskCreate" and isinstance(block.get("id"), str):
                         creating.add(block["id"])
                     elif name == "TaskUpdate" and isinstance(block.get("id"), str) \
@@ -920,6 +993,13 @@ def plan_steps(path: Union[str, "os.PathLike[str]"]) -> Optional[Tuple[int, int]
                         del tasks[number]
                     else:
                         tasks[number] = not _step_done(status)
+                for tid in [t for t in asked if _answers(entry, t)]:
+                    name, given = asked.pop(tid)
+                    if tid in failed:
+                        continue
+                    app = _app_plan(app, name, given)
+                    if name == _APP_PLAN and (app or isinstance(given.get("items"), list)):
+                        newest = "app"
                 result = entry.get("toolUseResult")
                 task = result.get("task") if isinstance(result, dict) else None
                 if not isinstance(task, dict) or task.get("id") is None:
@@ -930,6 +1010,8 @@ def plan_steps(path: Union[str, "os.PathLike[str]"]) -> Optional[Tuple[int, int]
                     newest = "task"
     if newest == "task":
         return (sum(tasks.values()), len(tasks)) if tasks else None
+    if newest == "app":
+        return (sum(1 for s in app if s != "completed"), len(app)) if app else None
     return todo if todo is not None and todo[1] else None
 
 

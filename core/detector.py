@@ -198,6 +198,13 @@ def worktree_owner(path: str) -> str:
     return m.group(1) if m else path
 
 
+def settings_stamp(cfg: Any) -> str:
+    """A hash of the settings that decide which sessions count, to notice when they change."""
+    names = ("skip_entrypoints", "skip_first_prompt_patterns", "skip_path_patterns", "skip_temp_folders",
+             "ignore_tail_patterns", "handoff_patterns")
+    return hashlib.sha256(repr([getattr(cfg, n, None) for n in names]).encode("utf-8")).hexdigest()[:16]
+
+
 def is_desktop(summary: Any) -> bool:
     """A session started or last continued in the Claude desktop app (its ``entrypoint``)."""
     names = (getattr(summary, "first_entrypoint", None), getattr(summary, "last_entrypoint", None))
@@ -609,6 +616,7 @@ class _Scan:
             self.state["since"] = timeutil.to_iso(since_floor)
         self.since_ts = since
         stored_classifier = self.state.get("classifier")
+        self.settings = settings_stamp(cfg)
         self.reclassify = stored_classifier != classify.CLASSIFIER_VERSION
         self.reclassify_failed = False
         self.drift = DriftCounter()
@@ -677,13 +685,20 @@ class _Scan:
         """True when this session owes a pass under the current classifier (contract 16.1)."""
         if info.get("reclassify") is True:
             return True
+        # Other [skip] or [detect] settings can change any verdict, an automated one included. Kept a
+        # session, not once for all: two Claude profiles can share one state.
+        known = info if info.get("why") == WHY_LIMIT else rec
+        if known is not None and known.get("settings") != self.settings:
+            return True
         if not self.reclassify:
             return False
         if rec is None or info.get("why") == WHY_LIMIT:
             return info.get("why") == WHY_LIMIT  # an older deferral lacks what the user did after it
         # v4 (contract 16.23): a clean, empty or api_error ending may be a cut-off, a limit read from
-        # its wording may be a plain reply, and plan steps were never counted. Automated runs stay.
-        return rec.get("verdict") != classify.AUTOMATED
+        # its wording may be a plain reply, and plan steps were never counted. v5: the desktop app's plan
+        # steps, and the folder of a session that moved. Automated runs stay, but
+        # not those skipped for a temp folder: they may have moved out of it.
+        return rec.get("verdict") != classify.AUTOMATED or rec.get("reason") == AUTOMATED_TEMP
 
     def one(self, uuid: str, path: Path, st: os.stat_result) -> None:
         rec = self.sessions.get(uuid)
@@ -703,7 +718,9 @@ class _Scan:
         if rec is None and not was_deferred and mtime < self.since_ts:
             self.result.ignored_old += 1
             return
-        if (not force and rec is not None and not was_deferred
+        # Moving a session to another folder moves its file and may change nothing in it.
+        same_folder = rec is not None and rec.get("stored_in") == path.parent.name
+        if (not force and same_folder and not was_deferred
                 and rec.get("size") == size and rec.get("mtime") == mtime):
             self.result.unchanged += 1
             return
@@ -714,7 +731,7 @@ class _Scan:
             # deadline without re-parsing.
             known = info.get("version")
             version = known if isinstance(known, str) else None
-            if info.get("why") == WHY_LIMIT and not force:
+            if info.get("why") == WHY_LIMIT and not force and info.get("stored_in") == path.parent.name:
                 until = _parse_ts(info.get("until"))
                 if until is not None and self.now_ts < until:
                     self.keep_deferred(uuid)
@@ -722,7 +739,7 @@ class _Scan:
                     return
         if version is None:
             version = transcript.content_version(path)
-        if not force and rec is not None and rec.get("version") == version:
+        if not force and same_folder and rec.get("version") == version:
             rec["size"], rec["mtime"] = size, mtime
             self.result.unchanged += 1
             return
@@ -737,7 +754,8 @@ class _Scan:
             self.result.reclassified += 1
         base: Dict[str, Any] = {"size": size, "mtime": mtime, "version": version,
                                 "item_id": (self.by_session.get(uuid) or {}).get("id"),
-                                "processed_at": self.stamp}
+                                "processed_at": self.stamp, "stored_in": path.parent.name,
+                                "settings": self.settings}
         launch = summary.launch_cwd
         auto = is_automated(summary, self.cfg, self.patterns)
         if auto is None and self.temp_roots is not None and in_temp_folder(launch, self.temp_roots):
@@ -764,7 +782,7 @@ class _Scan:
                 # The report lists a limit still waiting for its reset (no item yet), so the
                 # deferral keeps what a row needs (contract 16.3).
                 self.defer(uuid, st, version, WHY_LIMIT, until, extra={
-                    "cwd": launch, "project": project, "ended_at": timeutil.to_iso(ended),
+                    "stored_in": path.parent.name, "settings": self.settings, "cwd": launch, "project": project, "ended_at": timeutil.to_iso(ended),
                     "reason": reason, "resets_at": resets, "desktop": is_desktop(summary),
                     "steps": transcript.plan_steps(path),
                     "interrupted": bool(getattr(summary, "interrupted", False))})
@@ -800,7 +818,9 @@ class _Scan:
         elif verdict == classify.CLEAN and existing is not None:
             resumed = timeutil.mmdd(ended_local)
             ev = evidence.evidence_text(ending_of(existing), self.git(launch), resumed=resumed)
-            resume = existing.get("resume") if isinstance(existing.get("resume"), str) else resume_command(launch, uuid)
+            resume = existing.get("resume")
+            if launch or not isinstance(resume, str):  # it may go on somewhere else now
+                resume = resume_command(launch, uuid, desktop=desktop)
             item, applied = self.upsert(uuid, version, existing.get("project") or project,
                                         existing.get("title") or "", ev, True, resume, existing.get("reason"))
             if not applied:

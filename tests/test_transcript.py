@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import tempfile
@@ -773,6 +774,15 @@ class PendingToolTests(unittest.TestCase):
             return _a({"type": "tool_use", "id": "t", "name": "TodoWrite",
                        "input": {"todos": [{"content": "c", "status": s} for s in states]}})
 
+        def app(states: Any = None, error: bool = False, tool: str = "update_plan", **given: Any) -> str:
+            tid = "p%d" % next(ids)
+            if states is not None:
+                given["items"] = [{"content": "c", "status": s} for s in states]
+            return _a({"type": "tool_use", "id": tid, "name": "mcp__ccd_turn__" + tool, "input": given}) + "\n" + \
+                _u([{"type": "tool_result", "tool_use_id": tid, "content": "ok", "is_error": error}])
+
+        ids = itertools.count()
+        plan = app(["in_progress", "pending", "pending"], scope="first_task")
         three = [create("a"), created("a", "1"), create("b"), created("b", "2"), create("c"), created("c", "3")]
         cases = (
             ("none", [_u("Hi."), _a(_txt("Hello."))], None),
@@ -789,6 +799,23 @@ class PendingToolTests(unittest.TestCase):
                 {"type": "tool_result", "tool_use_id": "t2", "is_error": True, "content": "bad"}])], (0, 1)),
             ("a status that is not text", [_a({"type": "tool_use", "id": "t", "name": "TodoWrite",
                                               "input": {"todos": [{"status": []}, {"status": "completed"}]}})], (1, 2)),
+            ("the desktop app's plan", [plan], (3, 3)),
+            ("app: advance finishes one and starts the next", [plan, app(advance=True)], (2, 3)),
+            ("app: advance to the end", [plan] + [app(advance=True) for _ in range(3)], (0, 3)),
+            ("app: advance goes back to a skipped step",
+             [app(["pending", "in_progress"]), app(advance=True), app(advance=True)], (0, 2)),
+            ("app: done and start by number", [plan, app(done=[1, 3], start=2)], (1, 3)),
+            ("app: numbers that name no step", [plan, app(done=[0, 9, True, "1"], start="2")], (3, 3)),
+            ("app: a call that failed changes nothing", [plan, app(done=[1], error=True)], (3, 3)),
+            ("app: wrapping up checks off the list", [plan, app(tool="wrap_up", recap="r")], (0, 3)),
+            ("app: a new plan after wrapping up", [plan, app(tool="wrap_up"), app(["pending"])], (1, 1)),
+            ("app: the whole list wins over advance", [app(["in_progress", "pending"], advance=True)], (2, 2)),
+            ("app: wrapping up with no plan", [app(tool="wrap_up")], None),
+            ("app: wrapping up leaves another list alone", [todos("pending"), app(tool="wrap_up")], (1, 1)),
+            ("app: a status it doesn't know is pending", [app(["blocked", "completed"])], (1, 2)),
+            ("app: advance must be true, not 1", [app(["in_progress"]), app(advance=1)], (1, 1)),
+            ("app: an emptied plan does not bring back an older list", [app(["pending"]), todos("pending"), app([])], None),
+            ("app: the list used last counts", [plan, todos("completed")], (0, 1)),
             ("a subagent's list is not the session's",
              [json.dumps(dict(json.loads(todos("pending")), isSidechain=True))], None),
         )
@@ -798,6 +825,28 @@ class PendingToolTests(unittest.TestCase):
                 with self.subTest(case=name):
                     p.write_text("".join(x + "\n" for x in lines) + "{broken \"TaskCreate\"\n", encoding="utf-8")
                     self.assertEqual(transcript.plan_steps(p), expected)
+
+    def test_a_session_that_moved_belongs_to_its_new_folder(self) -> None:
+        first, new = "/Users/sam/scratch/s-1", "/Users/sam/workspace/boathouse"
+        cases = (
+            ("moved", new, first, new, new),
+            ("moved, then a cd below it", new, first, new + "/src/api", new),
+            ("a plain cd", first, first, new, first),
+            ("stored somewhere neither names", "/x", first, new, first),
+            ("a cd that is not a path", "relative", first, "relative", first),
+            ("a path with .. in it", new, first, new + "/../other", first),
+            ("a folder whose name only starts the same", new, first, new + "-two", first),
+        )
+        for name, stored, start, last, expected in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as d:
+                folder = Path(d) / "".join(c if c.isalnum() else "-" for c in stored)
+                folder.mkdir()
+                p = folder / "s.jsonl"
+                p.write_text("\n".join((_u("Hi.", cwd=start), _a(_txt("Moved."), cwd=last), _u("Go on.", cwd=last),
+                                        _a(_txt("Which banner?"), cwd=last))) + "\n", encoding="utf-8")
+                got = parse_transcript(p)
+                self.assertEqual((got.launch_cwd, got.moved), (expected, stored != start))
+                self.assertEqual(got, parse_lines(read_lines(p), "s", p))
 
     def test_how_the_turn_was_left(self) -> None:
         def use(name: str, tid: str, **kw: Any) -> str:

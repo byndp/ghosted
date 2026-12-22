@@ -114,7 +114,9 @@ need the user, don't assume the answer to an open question, then say what was do
 checked and what waits on you. What it may do is set by flags, not by the message:
 
 - It can read and edit files inside the session's folder. It has no command line, web access or MCP
-  servers. Hooks are off and your own allow rules don't apply.
+  servers. Hooks are off and your own allow rules don't apply. An organization's managed settings still do:
+  Ghosted refuses to send when it finds one on this computer that gives extra access, but it can't see those sent
+  from a server or by device management.
 - It can't edit files that take effect on their own: `.git`, `.claude`, `.github`, `.vscode`, `.env`, `.envrc`
   and similar. It can't edit files git ignores, or submodules, either.
 - It runs only when the repo has nothing uncommitted, untracked files included, so git can take back any
@@ -147,6 +149,34 @@ log (`~/.ghosted/logs/followup.log`) holds project names, short ids and outcomes
 | `ghosted test-push` | a test push through the channel you picked |
 | `ghosted sync` · `ghosted resync` · `ghosted pair` | for a self-hosted phone server (`--adapter remote`), which is not in this repo yet |
 | `ghosted doctor` · `ghosted init` · `ghosted install` · `ghosted uninstall` · `ghosted version` | setup |
+
+## Make it yours
+
+Ghosted is plain Python with no dependencies, under the MIT license: fork it and change it.
+
+Start with `~/.ghosted/config.toml` (`ghosted init` writes one with the settings spelled out):
+
+| To change | Set |
+|---|---|
+| Direct questions listed as waiting, or only with `--soft` | `[detect] direct_questions` |
+| Endings that should never count as a question | `[detect] ignore_tail_patterns` |
+| Folders or automated runs to leave out | `[skip] path_patterns`, `first_prompt_patterns` |
+| When uncommitted or unpushed work counts as old | `[unsaved]` |
+
+For the rest, clone the repo and edit:
+
+| To change | File |
+|---|---|
+| What counts as waiting on you | `core/classify.py` (raise `CLASSIFIER_VERSION` so old sessions are read again) |
+| How a session's history is read, plan steps included | `core/transcript.py` |
+| The report's words and order | `core/pull.py` |
+| What a followed-up session is told, and its limits | `core/followup.py` (`MESSAGE`, `MAX_TURNS`, `BUDGET_USD`) |
+
+Think twice before adding to `TOOLS` in `core/followup.py`: that short list is what keeps a followed-up
+session from running commands or sending anything while you're away.
+
+Then run `python3 -m unittest discover -s tests -t .`, and `./bin/ghosted report` to try it on your own
+history. The made-up sessions in `tests/fixtures/synthetic` are the quickest way to test a new rule.
 
 ## Privacy model
 

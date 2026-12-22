@@ -58,7 +58,7 @@ RATE_LIMIT = "rate_limit"            # the hook's StopFailure usage-limit reason
 # v1 = everything before contract 16.1; v2 split trailing_q into trailing_q / offer_q. The detector
 # re-processes stored sessions once when its state was written by another version. v3 = hand-offs
 # (16.10); v4 = cut-off sessions and the stricter limit wording (16.23).
-CLASSIFIER_VERSION = 4
+CLASSIFIER_VERSION = 5
 
 # Tiers (contract 16.1). *Waiting* = the user is the blocker; *soft* = a text heuristic that
 # probably needs nothing (counted, listed only with --soft).

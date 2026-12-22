@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ghosted"
-version = "0.3.0"
+version = "0.3.1"
 description = "Lists the Claude Code sessions still waiting on you, with the command to pick each back up."
 license = "MIT"
 requires-python = ">=3.9"

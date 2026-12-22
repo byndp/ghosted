@@ -41,7 +41,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
-from core import agents, classify, config, evidence, pull, timeutil, transcript
+from core import agents, classify, config, detector, evidence, pull, retention, timeutil, transcript
 from core import ledger as ledger_mod
 
 STATE_NAME = "followups.json"
@@ -170,6 +170,8 @@ def cannot_send(cfg: Any, env: Mapping[str, str]) -> Optional[str]:
     used = config.expand_path(config.claude_projects_default(env), env)
     if os.path.realpath(str(used)) != os.path.realpath(str(cfg.projects_dir)):
         return "Ghosted reads another history folder than the one `claude` uses here"
+    if retention.managed_access():
+        return "your organization's settings may let a session reach other folders"
     return None
 
 
@@ -278,6 +280,13 @@ def why_not(row: Mapping[str, Any], report: pull.Report, sent: Mapping[str, Mapp
         path = report.path_of(row["session_uuid"])
         if path is None or not user_wrote_after(path, prior.get("at")):
             return "already followed up; it needs you now"
+    summary = report.summary(row["session_uuid"])
+    if summary is None:
+        return "its history can't be read"
+    if summary.moved or summary.launch_cwd != row.get("_cwd"):
+        return "it moved to another folder"  # which one is worked out, and that is no basis for edits
+    if any(e.startswith(detector.DESKTOP_ENTRYPOINT) for e in summary.entrypoints):
+        return "it was used in the desktop app"
     return _folder_problem(row.get("_cwd"))
 
 
@@ -497,6 +506,8 @@ def _last_look(cfg: Any, report: pull.Report, uuid: str, states: Mapping[str, An
     if (rec.get("version"), rec.get("size"), rec.get("mtime")) != (version, stat.st_size, stat.st_mtime) \
             or stat.st_mtime > report.generated_at.timestamp():
         return "it changed since it was last read"
+    if rec.get("settings") != detector.settings_stamp(cfg):
+        return "your settings changed since it was last read"
     return None
 
 

@@ -12,7 +12,7 @@ This listing holds no code. Ghosted itself is a small open-source Python program
 (github.com/byndp/ghosted, MIT, standard library only, no network calls of its own), fetched and
 run by `uv` at a fixed, reviewed release. Run it with the Bash tool exactly as written here:
 
-    uvx --from git+https://github.com/byndp/ghosted@v0.3.0 ghosted
+    uvx --from git+https://github.com/byndp/ghosted@v0.3.1 ghosted
 
 Below, `GHOSTED` stands for that whole line. Do not change the version after `@`. The user
 approves the command the first time it runs.

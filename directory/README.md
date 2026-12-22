@@ -7,7 +7,7 @@ skill runs Ghosted through [uv](https://docs.astral.sh/uv/), pinned to a release
 repository:
 
 ```sh
-uvx --from git+https://github.com/byndp/ghosted@v0.3.0 ghosted report
+uvx --from git+https://github.com/byndp/ghosted@v0.3.1 ghosted report
 ```
 
 Claude asks before running it. Ghosted is standard-library Python under the MIT license, and it

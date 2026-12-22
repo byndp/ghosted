@@ -720,18 +720,23 @@ class _Gather:
         for uuid in self.active_uuids():
             rec = sessions.get(uuid) if isinstance(sessions.get(uuid), dict) else {}
             cwd = rec.get("cwd") if isinstance(rec.get("cwd"), str) else None
-            if cwd is None:
+            if cwd is None or self.moved_since(uuid, rec):
                 summary = self.r.summary(uuid)
                 cwd = getattr(summary, "launch_cwd", None) if summary is not None else None
             if isinstance(cwd, str) and cwd:
                 out.append(cwd)
         return out
 
+    def moved_since(self, uuid: str, rec: Mapping[str, Any]) -> bool:
+        """The session's file is in another folder than when it was last read."""
+        path = self.r.path_of(uuid)
+        return path is not None and rec.get("stored_in") != path.parent.name
+
     def project_of(self, uuid: str, rec: Mapping[str, Any]) -> Optional[str]:
         """The stored project, else (a maybe-active session the detector never processed) the
         project of the transcript's launch directory, as blocked_row works it out."""
         project = rec.get("project")
-        if isinstance(project, str):
+        if isinstance(project, str) and not self.moved_since(uuid, rec):
             return project
         summary = self.r.summary(uuid)
         if summary is None:
@@ -804,12 +809,13 @@ class _Gather:
         if deferred_active or cwd is None:
             summary = self.r.summary(uuid)
             if summary is not None:
-                cwd = cwd or summary.launch_cwd
+                if cwd is None or summary.moved:
+                    cwd, project = summary.launch_cwd, None  # moved since it was stored
                 ended = detector.ended_at(summary, self.now)
                 if deferred_active:
                     path = self.r.path_of(uuid)   # the stored count is from before it went on
                     steps = transcript.plan_steps(path) if path is not None else None
-                    rec = dict(rec, steps=list(steps) if steps else None)
+                    rec = dict(rec, steps=list(steps) if steps else None, desktop=detector.is_desktop(summary))
                     verdict, reason = classify.classify(summary, getattr(self.cfg, "ignore_tail_patterns", ()),
                                                         getattr(self.cfg, "handoff_patterns", None))
         if project is None:

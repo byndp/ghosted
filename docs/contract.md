@@ -21,7 +21,7 @@ Hard rules for anyone working in this repo:
 ```
 bin/ghosted                         launcher: resolves symlinks to the repo root, puts it on sys.path, runs core.cli.main
 core/                          Python package `core`
-  __init__.py                  __version__ = "0.3.0"
+  __init__.py                  __version__ = "0.3.1"
   config.py  minitoml.py  timeutil.py  ledger.py  sanitize.py
   transcript.py  classify.py  evidence.py  detector.py  digest.py  schedule.py
   candidates.py  hook.py  runner.py  install.py  report.py  cli.py
@@ -1644,8 +1644,17 @@ section replaces both for a turn that never finished. `CLASSIFIER_VERSION = 4`.
 - **Resume**: `claude --resume` finds a session from any directory (Claude Code 2.1.223+), so when the
   launch folder is gone the command is printed without `cd` and the row says so (`folder_gone`), decided
   when the report prints. A session whose first or last `entrypoint` starts with `claude-desktop` gets
-  `claude --desktop --resume <id>` (2.1.285+). The entrypoint value comes from a user report
-  (claude-code issue 117846), not the docs; not checked against a real desktop session.
+  `claude --desktop --resume <id>` (2.1.285+). The entrypoint value isn't in the docs. **Checked
+  2026-12-22 against three real desktop sessions** (app 19.39161.7, Claude Code 2.1.354): all three listed with
+  the right reason, and the command opened one in the app. It refuses a session the app already has open.
+- **A session that moved** (0.3.1): the desktop app can move a session to another folder, and its file then
+  sits under the new folder's name. When the first `cwd` isn't the folder the file is stored under, the last
+  `cwd`, or the folder above it that is, takes its place for the project, the git facts and the resume command
+  (`transcript.home_cwd`). A plain `cd` changes nothing, and with no match the first `cwd` stays.
+  The move is worked out, so a session whose file isn't stored under its first `cwd`, or one ever opened in the desktop app near its start, is never
+  followed up. Its file moves with it, so a record whose `stored_in` differs is read again.
+- **Changed settings** (0.3.1): a session's record keeps a hash of the `[skip]` and `[detect]` settings it was
+  read with (`settings`), and is read again when they differ, automated ones included.
 - **Worktrees**: a session in `<repo>/.claude/worktrees/<name>`, or in any linked git worktree, belongs to
   the repo's project.
 - Known gaps: a session that ends on an API error (529 and the like) is still recorded and not listed,
@@ -1667,15 +1676,19 @@ can't be resumed. Desktop sessions are kept unless `desktopSessionCleanupPeriodD
   `deletes_in_days`). Waiting rows with `SOON_DAYS` (7) or less come first, soonest first, under
   `Deleted soon`, **whatever the window**: the scan floor is lowered to reach them, and they are counted in
   `checked` only when listed. Polite offers and handled items stay out.
-- A managed `cleanupPeriodDays` covers desktop sessions too, unless the desktop setting is there.
+- A managed `cleanupPeriodDays` covers desktop sessions too, and the desktop setting is then ignored.
 - One closing line names the setting (365, or 3650 for those already at 365; never a smaller number). JSON gains `retention: {days, desktop_days}`.
 
 ### 16.25 Open plan steps (2026-12-21)
 
 `transcript.plan_steps(path) -> (open, total) | None`, stored per session as `steps`: counts only, never a
 step's text. `TodoWrite` carries the whole list; `TaskCreate` adds a step (its id is in
-`toolUseResult.task.id`); `TaskUpdate` changes one, once its result came back without an error. A session that
-used both lists counts the one it used last. The whole file is read, but only lines holding a step
+`toolUseResult.task.id`); `TaskUpdate` changes one, once its result came back without an error. The desktop
+app (0.3.1) has its own plan tool, `mcp__ccd_turn__update_plan`: `items` is the whole list, `done`, `start`
+(step numbers from 1) and `advance` change it, and `mcp__ccd_turn__wrap_up` checks all of it off. That tool is
+not documented; these rules were read from app 19.39161.7 on 2026-12-22 and may change without notice, in
+which case its steps stop being counted and nothing else breaks. A session with several lists counts the one
+it used last. The whole file is read, but only lines holding a step
 marker are decoded. Subagent steps are ignored.
 
 A waiting row says `2 of 3 plan steps open`. A session with steps open and nothing else is **not**

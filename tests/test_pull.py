@@ -71,7 +71,7 @@ class Synth:
         launch = str(cwd or (self.workspace / project))
         if not gone:   # a launch folder that no longer exists is its own case (contract 16.23)
             Path(launch).mkdir(parents=True, exist_ok=True)
-        folder = self.projects / ("-" + launch.strip("/").replace("/", "-").replace(".", "-"))
+        folder = self.projects / re.sub(r"[^A-Za-z0-9]", "-", launch)   # Claude Code's own rule
         folder.mkdir(parents=True, exist_ok=True)
         lines = []
         t = ended - timedelta(minutes=10)
@@ -1013,6 +1013,10 @@ class CutOffTests(PullCase):
         self.assertTrue(report.rows[0]["resume"].endswith("claude --desktop --resume " + sid))
         self.assertIsNone(report.rows[0]["deletes_at"])      # the desktop app keeps its sessions
         self.settings(cleanupPeriodDays=30, desktopSessionCleanupPeriodDays=28)
+        self.assertEqual(self.gather("30d").rows[0]["deletes_in_days"], 5)
+        # An organization's number covers desktop sessions, and the user's desktop setting is ignored.
+        (self.root / "managed.json").write_text('{"cleanupPeriodDays": 30}')
+        self.settings(desktopSessionCleanupPeriodDays=90)
         self.assertEqual(self.gather("30d").rows[0]["deletes_in_days"], 5)
 
 

@@ -623,7 +623,7 @@ class PluginFilesTests(unittest.TestCase):
     def test_plugin_manifest(self) -> None:
         data = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(data["name"], "ghosted")
-        self.assertEqual(data["version"], "0.3.0")
+        self.assertEqual(data["version"], "0.3.1")
         self.assertEqual(data["author"], {"name": "Studio 2133", "url": "https://github.com/byndp"})
         self.assertEqual(data["license"], "MIT")
         self.assertTrue((ROOT / "LICENSE").read_text(encoding="utf-8").startswith("MIT License"))

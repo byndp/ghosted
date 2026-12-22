@@ -984,7 +984,7 @@ class SaveOfferTests(unittest.TestCase):
 
 class TierTests(unittest.TestCase):
     def test_constants(self) -> None:
-        self.assertEqual(C.CLASSIFIER_VERSION, 4)
+        self.assertEqual(C.CLASSIFIER_VERSION, 5)
         self.assertEqual((C.OFFER_Q, C.WAITING, C.SOFT), ("offer_q", "waiting", "soft"))
         self.assertEqual(C.TIERS, ("waiting", "soft"))
         self.assertFalse(C.WAITING_REASONS & C.SOFT_REASONS)

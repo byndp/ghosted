@@ -1,6 +1,6 @@
 {
   "name": "ghosted",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Lists the Claude Code sessions still waiting on you (an unanswered question, work cut off mid-task, a usage limit, a plan to approve), how long until Claude Code deletes each one, and the command to pick it back up. Type /ghosted. It sends nothing to any server.",
   "author": {
     "name": "Studio 2133",

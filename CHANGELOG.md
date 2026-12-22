@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1
+
+Tried on real sessions from the Claude desktop app for the first time.
+
+- Plan steps from the desktop app are counted. It uses its own plan tool, which 0.3.0 didn't know.
+- A session you moved to another folder in the desktop app is listed under the new folder, and its resume
+  command goes there.
+- The first report after the update reads your history again, so sessions you already have are corrected too.
+- `ghosted followup` is stricter. It leaves out sessions that moved to another folder, and sends nothing when an
+  organization's settings on this computer give Claude extra access.
+- Changed `[skip]` and `[detect]` settings now apply to sessions Ghosted already read.
+- New docs: [what Claude Code does itself now](docs/built-in.md), with dates, and
+  [how to change Ghosted](docs/guide.md#make-it-yours).
+
 ## 0.3.0
 
 **Fixed**

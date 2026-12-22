@@ -125,5 +125,5 @@ neutral titles through the channel you choose (a self-hosted phone server gets m
 - [docs/guide.md](docs/guide.md) covers unsaved work, the two `CLAUDE.md` rules, optional phone
   pushes (the Claude app or ntfy), every command and the full privacy model.
 - [docs/contract.md](docs/contract.md) is the build contract: interfaces, formats and rules.
-- It runs on macOS and Linux, and is tested on both on every change. Windows isn't supported yet.
-- License: [MIT](LICENSE).
+- [docs/built-in.md](docs/built-in.md) tracks what Claude Code does itself now, and who still needs this.
+- Tested on macOS and Linux on every change; Windows isn't supported yet. License: [MIT](LICENSE).

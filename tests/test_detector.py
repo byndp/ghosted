@@ -894,10 +894,10 @@ class ReclassifyTests(FixtureSetMixin, unittest.TestCase):
         self.assertEqual(self.item_for(self.q)["reason"], "trailing_q")
 
     def open_question_uuids(self) -> List[str]:
-        """The sessions a stale classifier re-reads: every one that is not automated (v4, contract
-        16.23: any other ending may be a cut-off now)."""
+        """The sessions a stale classifier re-reads: every one that is not automated (contract 16.23:
+        any other ending may be a cut-off now), and those skipped for a temp folder they may have left."""
         return sorted(u for u, rec in self.ledger.load_state()["sessions"].items()
-                      if rec.get("verdict") != "automated")
+                      if rec.get("verdict") != "automated" or rec.get("reason") == "temp_folder")
 
     def test_state_records_the_classifier_version(self) -> None:
         self.assertEqual(self.ledger.load_state()["classifier"], classify.CLASSIFIER_VERSION)
@@ -931,6 +931,13 @@ class ReclassifyTests(FixtureSetMixin, unittest.TestCase):
                 with mock.patch.object(transcript, "parse_transcript", wraps=transcript.parse_transcript) as pt:
                     r = detector.scan(self.cfg, self.ledger, at(timedelta(hours=1 if stale else 2, minutes=5)))
                 self.assertEqual((pt.call_count, r.reclassified), (0, 0))  # once only
+
+    def test_an_update_reads_temp_folder_sessions_again_but_not_automated_runs(self) -> None:
+        stale = mock.Mock(reclassify=True, settings="s")
+        for reason, again in (("temp_folder", True), ("entrypoint", False)):
+            with self.subTest(reason=reason):
+                rec = {"verdict": classify.AUTOMATED, "reason": reason, "settings": "s"}
+                self.assertIs(detector._Scan.forced(stale, rec, {}), again)
 
     def test_closed_items_get_the_reason_without_reopening(self) -> None:
         item, _ = self.ledger.set_status(self.item_for(self.q)["id"], "done", now=NOW)
