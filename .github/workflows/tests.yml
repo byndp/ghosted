@@ -18,7 +18,8 @@ jobs:
             python: "3.9"
           - os: ubuntu-latest
             python: "3.13"
-          - os: macos-latest
+          # Intel: GitHub runs short of Apple-chip Macs, and a job that gets none is cancelled.
+          - os: macos-15-intel
             python: "3.13"
     steps:
       - uses: actions/checkout@v4
