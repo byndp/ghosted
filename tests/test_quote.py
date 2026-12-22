@@ -254,12 +254,12 @@ class ConsistencyTests(unittest.TestCase):
         n = 50 * 1024
         for text in ("so, " * (n // 4) + "?", ". " * (n // 2) + "x?", "a." * (n // 2), "_" * n + "a?"):
             with self.subTest(head=text[:4]):
-                t0 = time.perf_counter()
+                t0 = time.process_time()
                 reasons = ("trailing_q", "offer_q", "save_offer", "want_me_to", "ask_user", "plan_approval",
                            "agent_blocked")
                 for reason in reasons:
                     extract(s(text, text), OQ, reason)
-                self.assertLess(time.perf_counter() - t0, 0.3 * len(reasons))  # linear: quadratic takes seconds
+                self.assertLess(time.process_time() - t0, 0.3 * len(reasons))  # linear: quadratic takes seconds
 
 
 if __name__ == "__main__":

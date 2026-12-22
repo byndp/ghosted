@@ -457,13 +457,13 @@ class PerformanceTests(unittest.TestCase):
         }
         for name, text in cases.items():
             with self.subTest(case=name):
-                t0 = time.perf_counter()
+                t0 = time.process_time()
                 classify(summary(text), DEFAULTS)
                 C.is_offer(text)
                 C.question_sentence_span(text)
                 C.phrase_sentence_span(text)
                 C.final_sentence_span(text)
-                self.assertLess(time.perf_counter() - t0, 0.5)
+                self.assertLess(time.process_time() - t0, 2.0)  # linear is 0.1 s here, 0.6 s on a slow CI Mac; quadratic takes many seconds
 
 
 # --------------------------------------------------------------------------- v2 (contract 16.1)
